@@ -1,0 +1,7 @@
+[book]
+authors = ["Trim Bresilla"]
+language = "en"
+title = "Warp Documentation"
+
+[output.html]
+default-theme = "navy"
