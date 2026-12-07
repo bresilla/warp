@@ -1,0 +1,1478 @@
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use clap::{Args, Subcommand};
+use ed25519_dalek::SigningKey;
+use rand::RngExt;
+use serde::Serialize;
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use uuid::Uuid;
+
+use crate::server::control::token_hash::hash_token;
+
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0000_past_vulture.sql",
+        include_str!("../migrations/0000_past_vulture.sql"),
+    ),
+    (
+        "0001_stormy_bill_hollister.sql",
+        include_str!("../migrations/0001_stormy_bill_hollister.sql"),
+    ),
+    (
+        "0002_tiny_stark_industries.sql",
+        include_str!("../migrations/0002_tiny_stark_industries.sql"),
+    ),
+    (
+        "0003_closed_nebula.sql",
+        include_str!("../migrations/0003_closed_nebula.sql"),
+    ),
+    (
+        "0004_icy_talkback.sql",
+        include_str!("../migrations/0004_icy_talkback.sql"),
+    ),
+    (
+        "0005_clean_serpent_society.sql",
+        include_str!("../migrations/0005_clean_serpent_society.sql"),
+    ),
+    (
+        "0006_milky_jean_grey.sql",
+        include_str!("../migrations/0006_milky_jean_grey.sql"),
+    ),
+    (
+        "0007_remarkable_magma.sql",
+        include_str!("../migrations/0007_remarkable_magma.sql"),
+    ),
+    (
+        "0008_material_the_fury.sql",
+        include_str!("../migrations/0008_material_the_fury.sql"),
+    ),
+    (
+        "0009_mushy_human_torch.sql",
+        include_str!("../migrations/0009_mushy_human_torch.sql"),
+    ),
+    (
+        "0010_remarkable_timeslip.sql",
+        include_str!("../migrations/0010_remarkable_timeslip.sql"),
+    ),
+    (
+        "0011_productive_hellfire_club.sql",
+        include_str!("../migrations/0011_productive_hellfire_club.sql"),
+    ),
+    (
+        "0012_abandoned_wildside.sql",
+        include_str!("../migrations/0012_abandoned_wildside.sql"),
+    ),
+    (
+        "0013_quiet_toro.sql",
+        include_str!("../migrations/0013_quiet_toro.sql"),
+    ),
+    (
+        "0014_parallel_ares.sql",
+        include_str!("../migrations/0014_parallel_ares.sql"),
+    ),
+    (
+        "0016_glossy_greymalkin.sql",
+        include_str!("../migrations/0016_glossy_greymalkin.sql"),
+    ),
+    (
+        "0017_big_tyger_tiger.sql",
+        include_str!("../migrations/0017_big_tyger_tiger.sql"),
+    ),
+    (
+        "0018_adorable_the_hand.sql",
+        include_str!("../migrations/0018_adorable_the_hand.sql"),
+    ),
+    (
+        "0019_oauth_primary_keys.sql",
+        include_str!("../migrations/0019_oauth_primary_keys.sql"),
+    ),
+];
+
+const SYSTEM_USER_ID: &str = "warp-system";
+
+#[derive(Args, Debug)]
+pub struct AdminArgs {
+    /// PostgreSQL connection URL
+    #[arg(long, env = "DATABASE_URL")]
+    pub database_url: Option<String>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: AdminCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AdminCommand {
+    /// Database schema management
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
+    /// Generate cryptographic secrets for a Warp deployment
+    GenKey,
+    /// Summary counts across the control plane
+    Stats,
+    /// Full control-plane inventory snapshot
+    Snapshot,
+    /// Manage organizations
+    Org {
+        #[command(subcommand)]
+        command: OrgCommand,
+    },
+    /// Manage overlay networks
+    Network {
+        #[command(subcommand)]
+        command: NetworkCommand,
+    },
+    /// Manage public edge nodes
+    Edge {
+        #[command(subcommand)]
+        command: EdgeAdminCommand,
+    },
+    /// Manage connectivity relays
+    Relay {
+        #[command(subcommand)]
+        command: RelayAdminCommand,
+    },
+    /// Manage enrolled devices
+    Device {
+        #[command(subcommand)]
+        command: DeviceAdminCommand,
+    },
+    /// Inspect or delete public tunnels
+    Tunnel {
+        #[command(subcommand)]
+        command: TunnelAdminCommand,
+    },
+    /// Manage device enrollment tokens
+    Token {
+        #[command(subcommand)]
+        command: TokenAdminCommand,
+    },
+    /// Audit log utilities
+    Audit {
+        #[command(subcommand)]
+        command: AuditAdminCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DbCommand {
+    /// Apply pending embedded PostgreSQL migrations
+    Migrate,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OrgCommand {
+    /// List organizations
+    List,
+    /// Create an organization
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value_t = true)]
+        quick_enroll: bool,
+    },
+    /// Delete an organization by id or slug
+    Delete { org: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetworkCommand {
+    /// List networks
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Create a network in an organization
+    Create {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "10.7.0.0/24")]
+        cidr: String,
+        #[arg(long, default_value_t = 1280)]
+        mtu: i32,
+        #[arg(long, default_value = "allow")]
+        default_action: String,
+    },
+    /// Delete a network by UUID
+    Delete { id: Uuid },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EdgeAdminCommand {
+    /// List registered edges
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Create an edge and issue a one-time registration token
+    Create {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        domain: String,
+        #[arg(long, default_value = "unknown")]
+        region: String,
+        #[arg(long, default_value_t = 100)]
+        capacity_limit: i32,
+        #[arg(long, default_value_t = 60)]
+        token_ttl_minutes: i64,
+    },
+    /// Issue a fresh one-time registration token for an edge
+    Token {
+        edge_id: Uuid,
+        #[arg(long, default_value_t = 60)]
+        ttl_minutes: i64,
+    },
+    /// Delete an edge by UUID
+    Delete { id: Uuid },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RelayAdminCommand {
+    /// List connectivity relays
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Create a relay and issue a one-time registration token
+    Create {
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value = "unknown")]
+        region: String,
+        #[arg(long, default_value_t = 60)]
+        token_ttl_minutes: i64,
+    },
+    /// Issue a fresh one-time registration token for a relay
+    Token {
+        relay_id: Uuid,
+        #[arg(long, default_value_t = 60)]
+        ttl_minutes: i64,
+    },
+    /// Delete a relay by UUID
+    Delete { id: Uuid },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DeviceAdminCommand {
+    /// List devices and network memberships
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Activate pending memberships for a device
+    Approve { endpoint_id: String },
+    /// Suspend all memberships for a device
+    Suspend { endpoint_id: String },
+    /// Delete a device by endpoint_id
+    Delete { endpoint_id: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TunnelAdminCommand {
+    /// List tunnels
+    List {
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        active_only: bool,
+    },
+    /// Delete a tunnel by UUID
+    Delete { id: Uuid },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TokenAdminCommand {
+    /// List enrollment tokens
+    List {
+        #[arg(long)]
+        network: Option<Uuid>,
+    },
+    /// Create a single-use device enrollment token
+    Create {
+        #[arg(long)]
+        network: Uuid,
+        #[arg(long, default_value_t = 60)]
+        ttl_minutes: i64,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// Revoke an enrollment token by hash prefix or full hash
+    Revoke { token_hash: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AuditAdminCommand {
+    /// Verify the HMAC hash chain for an organization
+    Verify {
+        #[arg(long)]
+        org: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct GenKeyOutput {
+    pub policy_key_base64: String,
+    pub policy_pubkey_hex: String,
+    pub service_secret_hex: String,
+    pub audit_hmac_key_hex: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MigrateOutput {
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
+    pub total: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ControlStats {
+    pub organizations: i64,
+    pub networks: i64,
+    pub devices_total: i64,
+    pub devices_online: i64,
+    pub edges_total: i64,
+    pub edges_healthy: i64,
+    pub relays_total: i64,
+    pub relays_healthy: i64,
+    pub tunnels_total: i64,
+    pub tunnels_active: i64,
+    pub enrollment_tokens_active: i64,
+    pub policies: i64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct OrgSummary {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub quick_enroll_enabled: bool,
+    pub snapshot_version: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct NetworkSummary {
+    pub id: Uuid,
+    pub organization_id: String,
+    pub name: String,
+    pub cidr: String,
+    pub mtu: i32,
+    pub default_action: String,
+    pub version: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct EdgeSummary {
+    pub id: Uuid,
+    pub organization_id: String,
+    pub name: String,
+    pub kind: String,
+    pub region: String,
+    pub domain: String,
+    pub public_ip: Option<String>,
+    pub capacity_limit: i32,
+    pub active_tunnels: i32,
+    pub status: String,
+    pub last_heartbeat_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct RelaySummary {
+    pub id: Uuid,
+    pub organization_id: Option<String>,
+    pub name: String,
+    pub url: String,
+    pub region: String,
+    pub status: String,
+    pub qad_enabled: bool,
+    pub access_mode: String,
+    pub last_heartbeat_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct DeviceSummary {
+    pub endpoint_id: String,
+    pub organization_id: String,
+    pub name: String,
+    pub device_type: String,
+    pub tenant_ipv6: String,
+    pub public_ip: Option<String>,
+    pub agent_connected: bool,
+    pub last_seen: String,
+    pub network_id: Option<Uuid>,
+    pub assigned_ip: Option<String>,
+    pub membership_status: Option<String>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TunnelSummary {
+    pub id: Uuid,
+    pub organization_id: String,
+    pub network_id: Uuid,
+    pub endpoint_id: String,
+    pub edge_id: Option<Uuid>,
+    pub local_port: i32,
+    pub protocol: String,
+    pub subdomain: String,
+    pub public_hostname: String,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct EnrollmentTokenSummary {
+    pub token_hash: String,
+    pub organization_id: String,
+    pub network_id: Uuid,
+    pub tags: Vec<String>,
+    pub expires_at: String,
+    pub used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ControlSnapshot {
+    pub stats: ControlStats,
+    pub organizations: Vec<OrgSummary>,
+    pub networks: Vec<NetworkSummary>,
+    pub edges: Vec<EdgeSummary>,
+    pub relays: Vec<RelaySummary>,
+    pub devices: Vec<DeviceSummary>,
+    pub tunnels: Vec<TunnelSummary>,
+    pub enrollment_tokens: Vec<EnrollmentTokenSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IssuedToken {
+    pub id: Uuid,
+    pub token: String,
+    pub token_hash: String,
+    pub expires_at: String,
+}
+
+pub async fn run(args: AdminArgs) -> Result<()> {
+    let json = args.json;
+    if matches!(args.command, AdminCommand::GenKey) {
+        let keys = generate_keys();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&keys)?);
+        } else {
+            println!("WARP_POLICY_KEY={}", keys.policy_key_base64);
+            println!("WARP_POLICY_PUBKEY={}", keys.policy_pubkey_hex);
+            println!("WARP_SERVICE_SECRET={}", keys.service_secret_hex);
+            println!("WARP_AUDIT_HMAC_KEY={}", keys.audit_hmac_key_hex);
+        }
+        return Ok(());
+    }
+
+    let database_url = args
+        .database_url
+        .context("DATABASE_URL (or --database-url) is required")?;
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&database_url)
+        .await
+        .context("connect to PostgreSQL")?;
+
+    match args.command {
+        AdminCommand::GenKey => unreachable!(),
+        AdminCommand::Db {
+            command: DbCommand::Migrate,
+        } => {
+            let out = run_migrations(&pool).await?;
+            print_output(json, &out, || {
+                println!(
+                    "migrations complete: {} applied, {} skipped ({} total)",
+                    out.applied.len(),
+                    out.skipped.len(),
+                    out.total
+                );
+            })?;
+        }
+        AdminCommand::Stats => {
+            let stats = query_stats(&pool).await?;
+            print_output(json, &stats, || {
+                println!("organizations: {}", stats.organizations);
+                println!("networks:      {}", stats.networks);
+                println!(
+                    "devices:       {} ({} online)",
+                    stats.devices_total, stats.devices_online
+                );
+                println!(
+                    "edges:         {} ({} healthy)",
+                    stats.edges_total, stats.edges_healthy
+                );
+                println!(
+                    "relays:        {} ({} healthy)",
+                    stats.relays_total, stats.relays_healthy
+                );
+                println!(
+                    "tunnels:       {} ({} active)",
+                    stats.tunnels_total, stats.tunnels_active
+                );
+                println!("tokens active: {}", stats.enrollment_tokens_active);
+                println!("policies:      {}", stats.policies);
+            })?;
+        }
+        AdminCommand::Snapshot => {
+            let snapshot = ControlSnapshot {
+                stats: query_stats(&pool).await?,
+                organizations: list_orgs(&pool).await?,
+                networks: list_networks(&pool, None).await?,
+                edges: list_edges(&pool, None).await?,
+                relays: list_relays(&pool, None).await?,
+                devices: list_devices(&pool, None).await?,
+                tunnels: list_tunnels(&pool, None, false).await?,
+                enrollment_tokens: list_tokens(&pool, None).await?,
+            };
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        }
+        AdminCommand::Org { command } => run_org(&pool, command, json).await?,
+        AdminCommand::Network { command } => run_network(&pool, command, json).await?,
+        AdminCommand::Edge { command } => run_edge(&pool, command, json).await?,
+        AdminCommand::Relay { command } => run_relay(&pool, command, json).await?,
+        AdminCommand::Device { command } => run_device(&pool, command, json).await?,
+        AdminCommand::Tunnel { command } => run_tunnel(&pool, command, json).await?,
+        AdminCommand::Token { command } => run_token(&pool, command, json).await?,
+        AdminCommand::Audit {
+            command: AuditAdminCommand::Verify { org },
+        } => {
+            let hmac_key = std::env::var("WARP_AUDIT_HMAC_KEY")
+                .context("WARP_AUDIT_HMAC_KEY is required for audit verify")?;
+            if hmac_key.len() < 32 {
+                bail!("WARP_AUDIT_HMAC_KEY must be at least 32 characters");
+            }
+            let report =
+                crate::server::audit::verify_org_chain(&pool, hmac_key.as_bytes(), &org).await?;
+            let ok = report.error.is_none();
+            if json {
+                let payload = serde_json::json!({
+                    "org": org,
+                    "ok": ok,
+                    "events_verified": report.events_verified,
+                    "first_sequence": report.first_sequence,
+                    "last_sequence": report.last_sequence,
+                    "broken_at": report.broken_at,
+                    "error": report.error,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if let Some(err) = &report.error {
+                eprintln!(
+                    "Organization {org}: chain broken at {:?}: {err} ({} verified)",
+                    report.broken_at, report.events_verified
+                );
+            } else {
+                println!(
+                    "Organization {org}: {} events verified",
+                    report.events_verified
+                );
+            }
+            if !ok {
+                bail!("audit chain verification failed for organization {org}");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn generate_keys() -> GenKeyOutput {
+    let mut rng = rand::rng();
+    let mut policy_bytes = [0u8; 32];
+    let mut service_bytes = [0u8; 32];
+    let mut audit_bytes = [0u8; 32];
+    rng.fill(&mut policy_bytes);
+    rng.fill(&mut service_bytes);
+    rng.fill(&mut audit_bytes);
+
+    let signing = SigningKey::from_bytes(&policy_bytes);
+    GenKeyOutput {
+        policy_key_base64: base64::engine::general_purpose::STANDARD.encode(policy_bytes),
+        policy_pubkey_hex: hex::encode(signing.verifying_key().to_bytes()),
+        service_secret_hex: hex::encode(service_bytes),
+        audit_hmac_key_hex: hex::encode(audit_bytes),
+    }
+}
+
+fn generate_secret_token(prefix: &str) -> String {
+    let mut bytes = [0u8; 24];
+    rand::rng().fill(&mut bytes);
+    format!(
+        "{prefix}_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    )
+}
+
+async fn ensure_system_user(pool: &PgPool) -> Result<()> {
+    sqlx::query(
+        r#"INSERT INTO "user" (id, name, email, email_verified, role)
+           VALUES ($1, 'Warp System', 'system@warp.local', true, 'admin')
+           ON CONFLICT (id) DO NOTHING"#,
+    )
+    .bind(SYSTEM_USER_ID)
+    .execute(pool)
+    .await
+    .context("ensure system user")?;
+    Ok(())
+}
+
+async fn resolve_org_id(pool: &PgPool, org: &str) -> Result<String> {
+    let found: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM organization WHERE (id = $1 OR slug = $1) AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(org)
+    .fetch_optional(pool)
+    .await?;
+    found
+        .map(|(id,)| id)
+        .ok_or_else(|| anyhow::anyhow!("organization not found: {org}"))
+}
+
+async fn run_migrations(pool: &PgPool) -> Result<MigrateOutput> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _warp_migrations (
+             name TEXT PRIMARY KEY,
+             applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+         )",
+    )
+    .execute(pool)
+    .await
+    .context("create _warp_migrations table")?;
+
+    let applied_rows: Vec<(String,)> =
+        sqlx::query_as("SELECT name FROM _warp_migrations ORDER BY name")
+            .fetch_all(pool)
+            .await?;
+    let mut already: std::collections::HashSet<String> =
+        applied_rows.into_iter().map(|(n,)| n).collect();
+
+    if already.is_empty() {
+        let existing_org: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT to_regclass('public.organization')::text")
+                .fetch_optional(pool)
+                .await?;
+        let has_schema = existing_org.and_then(|(v,)| v).is_some();
+        if has_schema {
+            for (name, _) in MIGRATIONS {
+                sqlx::query(
+                    "INSERT INTO _warp_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING",
+                )
+                .bind(name)
+                .execute(pool)
+                .await?;
+                already.insert((*name).to_string());
+            }
+            return Ok(MigrateOutput {
+                applied: Vec::new(),
+                skipped: MIGRATIONS.iter().map(|(n, _)| (*n).to_string()).collect(),
+                total: MIGRATIONS.len(),
+            });
+        }
+    }
+
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, sql) in MIGRATIONS {
+        if already.contains(*name) {
+            skipped.push((*name).to_string());
+            continue;
+        }
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql(*sql)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("apply migration {name}"))?;
+        sqlx::query("INSERT INTO _warp_migrations (name) VALUES ($1)")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        applied.push((*name).to_string());
+    }
+
+    Ok(MigrateOutput {
+        applied,
+        skipped,
+        total: MIGRATIONS.len(),
+    })
+}
+
+async fn query_stats(pool: &PgPool) -> Result<ControlStats> {
+    let organizations: (i64,) =
+        sqlx::query_as("SELECT COUNT(*)::bigint FROM organization WHERE deleted_at IS NULL")
+            .fetch_one(pool)
+            .await?;
+    let networks: (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM networks")
+        .fetch_one(pool)
+        .await?;
+    let devices: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE agent_connected)::bigint FROM devices",
+    )
+    .fetch_one(pool)
+    .await?;
+    let edges: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE status = 'healthy')::bigint FROM edges",
+    )
+    .fetch_one(pool)
+    .await?;
+    let relays: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE status = 'healthy')::bigint FROM relays",
+    )
+    .fetch_one(pool)
+    .await?;
+    let tunnels: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE status = 'active')::bigint FROM tunnels",
+    )
+    .fetch_one(pool)
+    .await?;
+    let enrollment_tokens_active: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint FROM enrollment_tokens WHERE used_at IS NULL AND expires_at > now()",
+    )
+    .fetch_one(pool)
+    .await?;
+    let policies: (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM policies")
+        .fetch_one(pool)
+        .await?;
+
+    Ok(ControlStats {
+        organizations: organizations.0,
+        networks: networks.0,
+        devices_total: devices.0,
+        devices_online: devices.1,
+        edges_total: edges.0,
+        edges_healthy: edges.1,
+        relays_total: relays.0,
+        relays_healthy: relays.1,
+        tunnels_total: tunnels.0,
+        tunnels_active: tunnels.1,
+        enrollment_tokens_active: enrollment_tokens_active.0,
+        policies: policies.0,
+    })
+}
+
+async fn list_orgs(pool: &PgPool) -> Result<Vec<OrgSummary>> {
+    Ok(sqlx::query_as(
+        "SELECT id, name, slug, quick_enroll_enabled, snapshot_version, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM organization WHERE deleted_at IS NULL ORDER BY created_at ASC",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+async fn list_networks(pool: &PgPool, org_id: Option<&str>) -> Result<Vec<NetworkSummary>> {
+    let sql = if org_id.is_some() {
+        "SELECT id, organization_id, name, cidr::text AS cidr, mtu, default_action, version, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM networks WHERE organization_id = $1 ORDER BY created_at ASC"
+    } else {
+        "SELECT id, organization_id, name, cidr::text AS cidr, mtu, default_action, version, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM networks ORDER BY created_at ASC"
+    };
+    let mut q = sqlx::query_as::<_, NetworkSummary>(sql);
+    if let Some(id) = org_id {
+        q = q.bind(id);
+    }
+    Ok(q.fetch_all(pool).await?)
+}
+
+async fn list_edges(pool: &PgPool, org_id: Option<&str>) -> Result<Vec<EdgeSummary>> {
+    let sql = if org_id.is_some() {
+        "SELECT id, organization_id, name, kind, region, domain, public_ip::text AS public_ip, \
+                capacity_limit, active_tunnels, status, \
+                to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM edges WHERE organization_id = $1 ORDER BY created_at ASC"
+    } else {
+        "SELECT id, organization_id, name, kind, region, domain, public_ip::text AS public_ip, \
+                capacity_limit, active_tunnels, status, \
+                to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM edges ORDER BY created_at ASC"
+    };
+    let mut q = sqlx::query_as::<_, EdgeSummary>(sql);
+    if let Some(id) = org_id {
+        q = q.bind(id);
+    }
+    Ok(q.fetch_all(pool).await?)
+}
+
+async fn list_relays(pool: &PgPool, org_id: Option<&str>) -> Result<Vec<RelaySummary>> {
+    let sql = if org_id.is_some() {
+        "SELECT id, organization_id, name, url, region, status, qad_enabled, access_mode, \
+                to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM relays WHERE organization_id = $1 ORDER BY created_at ASC"
+    } else {
+        "SELECT id, organization_id, name, url, region, status, qad_enabled, access_mode, \
+                to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM relays ORDER BY created_at ASC"
+    };
+    let mut q = sqlx::query_as::<_, RelaySummary>(sql);
+    if let Some(id) = org_id {
+        q = q.bind(id);
+    }
+    Ok(q.fetch_all(pool).await?)
+}
+
+async fn list_devices(pool: &PgPool, org_id: Option<&str>) -> Result<Vec<DeviceSummary>> {
+    let sql = if org_id.is_some() {
+        "SELECT d.endpoint_id, d.organization_id, d.name, d.type AS device_type, \
+                d.tenant_ipv6::text AS tenant_ipv6, d.public_ip::text AS public_ip, \
+                d.agent_connected, \
+                to_char(d.last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_seen, \
+                nm.network_id, nm.assigned_ip::text AS assigned_ip, nm.status AS membership_status \
+         FROM devices d \
+         LEFT JOIN network_memberships nm ON nm.endpoint_id = d.endpoint_id \
+         WHERE d.organization_id = $1 ORDER BY d.last_seen DESC"
+    } else {
+        "SELECT d.endpoint_id, d.organization_id, d.name, d.type AS device_type, \
+                d.tenant_ipv6::text AS tenant_ipv6, d.public_ip::text AS public_ip, \
+                d.agent_connected, \
+                to_char(d.last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_seen, \
+                nm.network_id, nm.assigned_ip::text AS assigned_ip, nm.status AS membership_status \
+         FROM devices d \
+         LEFT JOIN network_memberships nm ON nm.endpoint_id = d.endpoint_id \
+         ORDER BY d.last_seen DESC"
+    };
+    let mut q = sqlx::query_as::<_, DeviceSummary>(sql);
+    if let Some(id) = org_id {
+        q = q.bind(id);
+    }
+    Ok(q.fetch_all(pool).await?)
+}
+
+async fn list_tunnels(
+    pool: &PgPool,
+    org_id: Option<&str>,
+    active_only: bool,
+) -> Result<Vec<TunnelSummary>> {
+    let sql = match (org_id.is_some(), active_only) {
+        (true, true) => {
+            "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
+                    subdomain, public_hostname, status, error_message, \
+                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+             FROM tunnels WHERE organization_id = $1 AND status = 'active' ORDER BY created_at DESC"
+        }
+        (true, false) => {
+            "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
+                    subdomain, public_hostname, status, error_message, \
+                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+             FROM tunnels WHERE organization_id = $1 ORDER BY created_at DESC"
+        }
+        (false, true) => {
+            "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
+                    subdomain, public_hostname, status, error_message, \
+                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+             FROM tunnels WHERE status = 'active' ORDER BY created_at DESC"
+        }
+        (false, false) => {
+            "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
+                    subdomain, public_hostname, status, error_message, \
+                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+             FROM tunnels ORDER BY created_at DESC"
+        }
+    };
+    let mut q = sqlx::query_as::<_, TunnelSummary>(sql);
+    if let Some(id) = org_id {
+        q = q.bind(id);
+    }
+    Ok(q.fetch_all(pool).await?)
+}
+
+async fn list_tokens(
+    pool: &PgPool,
+    network_id: Option<Uuid>,
+) -> Result<Vec<EnrollmentTokenSummary>> {
+    let sql = if network_id.is_some() {
+        "SELECT token_hash, organization_id, network_id, tags, \
+                to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
+                to_char(used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS used_at, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM enrollment_tokens WHERE network_id = $1 ORDER BY created_at DESC"
+    } else {
+        "SELECT token_hash, organization_id, network_id, tags, \
+                to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
+                to_char(used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS used_at, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+         FROM enrollment_tokens ORDER BY created_at DESC"
+    };
+    let mut q = sqlx::query_as::<_, EnrollmentTokenSummary>(sql);
+    if let Some(id) = network_id {
+        q = q.bind(id);
+    }
+    Ok(q.fetch_all(pool).await?)
+}
+
+async fn run_org(pool: &PgPool, command: OrgCommand, json: bool) -> Result<()> {
+    match command {
+        OrgCommand::List => {
+            let rows = list_orgs(pool).await?;
+            print_output(json, &rows, || {
+                for r in &rows {
+                    println!("{}\t{}\t{}", r.id, r.slug, r.name);
+                }
+            })?;
+        }
+        OrgCommand::Create {
+            name,
+            slug,
+            id,
+            quick_enroll,
+        } => {
+            let org_id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
+            let row: OrgSummary = sqlx::query_as(
+                "INSERT INTO organization (id, name, slug, quick_enroll_enabled) \
+                 VALUES ($1, $2, $3, $4) \
+                 RETURNING id, name, slug, quick_enroll_enabled, snapshot_version, \
+                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+            )
+            .bind(&org_id)
+            .bind(&name)
+            .bind(&slug)
+            .bind(quick_enroll)
+            .fetch_one(pool)
+            .await?;
+            print_output(json, &row, || {
+                println!("created organization {} ({})", row.slug, row.id);
+            })?;
+        }
+        OrgCommand::Delete { org } => {
+            let org_id = resolve_org_id(pool, &org).await?;
+            sqlx::query("DELETE FROM organization WHERE id = $1")
+                .bind(&org_id)
+                .execute(pool)
+                .await?;
+            let out = serde_json::json!({ "deleted": org_id });
+            print_output(json, &out, || println!("deleted organization {org_id}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_network(pool: &PgPool, command: NetworkCommand, json: bool) -> Result<()> {
+    match command {
+        NetworkCommand::List { org } => {
+            let org_id = match org {
+                Some(ref o) => Some(resolve_org_id(pool, o).await?),
+                None => None,
+            };
+            let rows = list_networks(pool, org_id.as_deref()).await?;
+            print_output(json, &rows, || {
+                for r in &rows {
+                    println!("{}\t{}\t{}\t{}", r.id, r.name, r.cidr, r.default_action);
+                }
+            })?;
+        }
+        NetworkCommand::Create {
+            org,
+            name,
+            cidr,
+            mtu,
+            default_action,
+        } => {
+            let org_id = resolve_org_id(pool, &org).await?;
+            let row: NetworkSummary = sqlx::query_as(
+                "INSERT INTO networks (organization_id, name, cidr, mtu, default_action) \
+                 VALUES ($1, $2, $3::cidr, $4, $5) \
+                 RETURNING id, organization_id, name, cidr::text AS cidr, mtu, default_action, version, \
+                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+            )
+            .bind(&org_id)
+            .bind(&name)
+            .bind(&cidr)
+            .bind(mtu)
+            .bind(&default_action)
+            .fetch_one(pool)
+            .await?;
+            print_output(json, &row, || {
+                println!("created network {} ({}) {}", row.name, row.id, row.cidr);
+            })?;
+        }
+        NetworkCommand::Delete { id } => {
+            sqlx::query("DELETE FROM networks WHERE id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            let out = serde_json::json!({ "deleted": id });
+            print_output(json, &out, || println!("deleted network {id}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_edge(pool: &PgPool, command: EdgeAdminCommand, json: bool) -> Result<()> {
+    match command {
+        EdgeAdminCommand::List { org } => {
+            let org_id = match org {
+                Some(ref o) => Some(resolve_org_id(pool, o).await?),
+                None => None,
+            };
+            let rows = list_edges(pool, org_id.as_deref()).await?;
+            print_output(json, &rows, || {
+                for r in &rows {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}/{}",
+                        r.id, r.name, r.domain, r.status, r.active_tunnels, r.capacity_limit
+                    );
+                }
+            })?;
+        }
+        EdgeAdminCommand::Create {
+            org,
+            name,
+            domain,
+            region,
+            capacity_limit,
+            token_ttl_minutes,
+        } => {
+            ensure_system_user(pool).await?;
+            let org_id = resolve_org_id(pool, &org).await?;
+            let edge: EdgeSummary = sqlx::query_as(
+                "INSERT INTO edges (organization_id, name, kind, region, domain, capacity_limit) \
+                 VALUES ($1, $2, 'self_hosted', $3, $4, $5) \
+                 RETURNING id, organization_id, name, kind, region, domain, public_ip::text AS public_ip, \
+                           capacity_limit, active_tunnels, status, \
+                           to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
+                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+            )
+            .bind(&org_id)
+            .bind(&name)
+            .bind(&region)
+            .bind(&domain)
+            .bind(capacity_limit)
+            .fetch_one(pool)
+            .await?;
+
+            let token = issue_edge_token(pool, &org_id, edge.id, token_ttl_minutes).await?;
+            let out = serde_json::json!({
+                "edge": edge,
+                "registration_token": token.token,
+                "token_hash": token.token_hash,
+                "expires_at": token.expires_at,
+            });
+            print_output(json, &out, || {
+                println!(
+                    "created edge {} ({}) domain={}",
+                    edge.name, edge.id, edge.domain
+                );
+                println!("registration_token={}", token.token);
+            })?;
+        }
+        EdgeAdminCommand::Token {
+            edge_id,
+            ttl_minutes,
+        } => {
+            ensure_system_user(pool).await?;
+            let (org_id,): (String,) =
+                sqlx::query_as("SELECT organization_id FROM edges WHERE id = $1")
+                    .bind(edge_id)
+                    .fetch_one(pool)
+                    .await
+                    .context("edge not found")?;
+            let token = issue_edge_token(pool, &org_id, edge_id, ttl_minutes).await?;
+            print_output(json, &token, || {
+                println!("edge_id={}", token.id);
+                println!("registration_token={}", token.token);
+                println!("expires_at={}", token.expires_at);
+            })?;
+        }
+        EdgeAdminCommand::Delete { id } => {
+            sqlx::query("DELETE FROM edges WHERE id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            let out = serde_json::json!({ "deleted": id });
+            print_output(json, &out, || println!("deleted edge {id}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn issue_edge_token(
+    pool: &PgPool,
+    org_id: &str,
+    edge_id: Uuid,
+    ttl_minutes: i64,
+) -> Result<IssuedToken> {
+    let raw = generate_secret_token("we");
+    let token_hash = hash_token(&raw);
+    let (expires_at,): (String,) = sqlx::query_as(
+        "INSERT INTO edge_registration_tokens (token_hash, organization_id, edge_id, created_by, expires_at) \
+         VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5)) \
+         RETURNING to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .bind(&token_hash)
+    .bind(org_id)
+    .bind(edge_id)
+    .bind(SYSTEM_USER_ID)
+    .bind(ttl_minutes as i32)
+    .fetch_one(pool)
+    .await?;
+    Ok(IssuedToken {
+        id: edge_id,
+        token: raw,
+        token_hash,
+        expires_at,
+    })
+}
+
+async fn run_relay(pool: &PgPool, command: RelayAdminCommand, json: bool) -> Result<()> {
+    match command {
+        RelayAdminCommand::List { org } => {
+            let org_id = match org {
+                Some(ref o) => Some(resolve_org_id(pool, o).await?),
+                None => None,
+            };
+            let rows = list_relays(pool, org_id.as_deref()).await?;
+            print_output(json, &rows, || {
+                for r in &rows {
+                    println!("{}\t{}\t{}\t{}", r.id, r.name, r.url, r.status);
+                }
+            })?;
+        }
+        RelayAdminCommand::Create {
+            org,
+            name,
+            url,
+            region,
+            token_ttl_minutes,
+        } => {
+            ensure_system_user(pool).await?;
+            let org_id = match org {
+                Some(ref o) => Some(resolve_org_id(pool, o).await?),
+                None => None,
+            };
+            let relay: RelaySummary = sqlx::query_as(
+                "INSERT INTO relays (organization_id, name, url, region) \
+                 VALUES ($1, $2, $3, $4) \
+                 RETURNING id, organization_id, name, url, region, status, qad_enabled, access_mode, \
+                           to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
+                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+            )
+            .bind(org_id.as_deref())
+            .bind(&name)
+            .bind(&url)
+            .bind(&region)
+            .fetch_one(pool)
+            .await?;
+
+            let token =
+                issue_relay_token(pool, org_id.as_deref(), relay.id, token_ttl_minutes).await?;
+            let out = serde_json::json!({
+                "relay": relay,
+                "registration_token": token.token,
+                "token_hash": token.token_hash,
+                "expires_at": token.expires_at,
+            });
+            print_output(json, &out, || {
+                println!(
+                    "created relay {} ({}) url={}",
+                    relay.name, relay.id, relay.url
+                );
+                println!("registration_token={}", token.token);
+            })?;
+        }
+        RelayAdminCommand::Token {
+            relay_id,
+            ttl_minutes,
+        } => {
+            ensure_system_user(pool).await?;
+            let (org_id,): (Option<String>,) =
+                sqlx::query_as("SELECT organization_id FROM relays WHERE id = $1")
+                    .bind(relay_id)
+                    .fetch_one(pool)
+                    .await
+                    .context("relay not found")?;
+            let token = issue_relay_token(pool, org_id.as_deref(), relay_id, ttl_minutes).await?;
+            print_output(json, &token, || {
+                println!("relay_id={}", token.id);
+                println!("registration_token={}", token.token);
+                println!("expires_at={}", token.expires_at);
+            })?;
+        }
+        RelayAdminCommand::Delete { id } => {
+            sqlx::query("DELETE FROM relays WHERE id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            let out = serde_json::json!({ "deleted": id });
+            print_output(json, &out, || println!("deleted relay {id}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn issue_relay_token(
+    pool: &PgPool,
+    org_id: Option<&str>,
+    relay_id: Uuid,
+    ttl_minutes: i64,
+) -> Result<IssuedToken> {
+    let raw = generate_secret_token("wr");
+    let token_hash = hash_token(&raw);
+    let (expires_at,): (String,) = sqlx::query_as(
+        "INSERT INTO relay_registration_tokens (token_hash, organization_id, relay_id, created_by, expires_at) \
+         VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5)) \
+         RETURNING to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .bind(&token_hash)
+    .bind(org_id)
+    .bind(relay_id)
+    .bind(SYSTEM_USER_ID)
+    .bind(ttl_minutes as i32)
+    .fetch_one(pool)
+    .await?;
+    Ok(IssuedToken {
+        id: relay_id,
+        token: raw,
+        token_hash,
+        expires_at,
+    })
+}
+
+async fn run_device(pool: &PgPool, command: DeviceAdminCommand, json: bool) -> Result<()> {
+    match command {
+        DeviceAdminCommand::List { org } => {
+            let org_id = match org {
+                Some(ref o) => Some(resolve_org_id(pool, o).await?),
+                None => None,
+            };
+            let rows = list_devices(pool, org_id.as_deref()).await?;
+            print_output(json, &rows, || {
+                for r in &rows {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        &r.endpoint_id[..r.endpoint_id.len().min(12)],
+                        r.name,
+                        r.assigned_ip.as_deref().unwrap_or("-"),
+                        if r.agent_connected {
+                            "online"
+                        } else {
+                            "offline"
+                        },
+                        r.membership_status.as_deref().unwrap_or("-"),
+                    );
+                }
+            })?;
+        }
+        DeviceAdminCommand::Approve { endpoint_id } => {
+            let res = sqlx::query(
+                "UPDATE network_memberships SET status = 'active' \
+                 WHERE endpoint_id = $1 AND status <> 'active'",
+            )
+            .bind(&endpoint_id)
+            .execute(pool)
+            .await?;
+            let out = serde_json::json!({
+                "endpoint_id": endpoint_id,
+                "status": "active",
+                "updated": res.rows_affected(),
+            });
+            print_output(json, &out, || println!("approved {endpoint_id}"))?;
+        }
+        DeviceAdminCommand::Suspend { endpoint_id } => {
+            let res = sqlx::query(
+                "UPDATE network_memberships SET status = 'suspended' WHERE endpoint_id = $1",
+            )
+            .bind(&endpoint_id)
+            .execute(pool)
+            .await?;
+            let out = serde_json::json!({
+                "endpoint_id": endpoint_id,
+                "status": "suspended",
+                "updated": res.rows_affected(),
+            });
+            print_output(json, &out, || println!("suspended {endpoint_id}"))?;
+        }
+        DeviceAdminCommand::Delete { endpoint_id } => {
+            sqlx::query("DELETE FROM devices WHERE endpoint_id = $1")
+                .bind(&endpoint_id)
+                .execute(pool)
+                .await?;
+            let out = serde_json::json!({ "deleted": endpoint_id });
+            print_output(json, &out, || println!("deleted device {endpoint_id}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_tunnel(pool: &PgPool, command: TunnelAdminCommand, json: bool) -> Result<()> {
+    match command {
+        TunnelAdminCommand::List { org, active_only } => {
+            let org_id = match org {
+                Some(ref o) => Some(resolve_org_id(pool, o).await?),
+                None => None,
+            };
+            let rows = list_tunnels(pool, org_id.as_deref(), active_only).await?;
+            print_output(json, &rows, || {
+                for r in &rows {
+                    println!(
+                        "{}\t{}\t:{}\t{}\t{}",
+                        r.id, r.public_hostname, r.local_port, r.protocol, r.status
+                    );
+                }
+            })?;
+        }
+        TunnelAdminCommand::Delete { id } => {
+            sqlx::query("DELETE FROM tunnels WHERE id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            let out = serde_json::json!({ "deleted": id });
+            print_output(json, &out, || println!("deleted tunnel {id}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_token(pool: &PgPool, command: TokenAdminCommand, json: bool) -> Result<()> {
+    match command {
+        TokenAdminCommand::List { network } => {
+            let rows = list_tokens(pool, network).await?;
+            print_output(json, &rows, || {
+                for r in &rows {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        &r.token_hash[..12],
+                        r.network_id,
+                        r.expires_at,
+                        r.used_at.as_deref().unwrap_or("unused"),
+                    );
+                }
+            })?;
+        }
+        TokenAdminCommand::Create {
+            network,
+            ttl_minutes,
+            tags,
+        } => {
+            ensure_system_user(pool).await?;
+            let (org_id,): (String,) =
+                sqlx::query_as("SELECT organization_id FROM networks WHERE id = $1")
+                    .bind(network)
+                    .fetch_one(pool)
+                    .await
+                    .context("network not found")?;
+            let raw = generate_secret_token("wt");
+            let token_hash = hash_token(&raw);
+            let (expires_at,): (String,) = sqlx::query_as(
+                "INSERT INTO enrollment_tokens (token_hash, organization_id, network_id, created_by, tags, expires_at) \
+                 VALUES ($1, $2, $3, $4, $5, now() + make_interval(mins => $6)) \
+                 RETURNING to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            )
+            .bind(&token_hash)
+            .bind(&org_id)
+            .bind(network)
+            .bind(SYSTEM_USER_ID)
+            .bind(&tags)
+            .bind(ttl_minutes as i32)
+            .fetch_one(pool)
+            .await?;
+
+            let out = serde_json::json!({
+                "token": raw,
+                "token_hash": token_hash,
+                "network_id": network,
+                "organization_id": org_id,
+                "tags": tags,
+                "expires_at": expires_at,
+            });
+            print_output(json, &out, || {
+                println!("enrollment_token={raw}");
+                println!("expires_at={expires_at}");
+            })?;
+        }
+        TokenAdminCommand::Revoke { token_hash } => {
+            let res = sqlx::query("DELETE FROM enrollment_tokens WHERE token_hash LIKE $1")
+                .bind(format!("{token_hash}%"))
+                .execute(pool)
+                .await?;
+            let out = serde_json::json!({ "revoked": res.rows_affected() });
+            print_output(json, &out, || {
+                println!("revoked {} token(s)", res.rows_affected())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn print_output<T: Serialize, F: FnOnce()>(json: bool, value: &T, human: F) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(value)?);
+    } else {
+        human();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_migrations_are_ordered_and_clean() {
+        assert_eq!(MIGRATIONS.len(), 19);
+        for (name, sql) in MIGRATIONS {
+            assert!(!sql.trim().is_empty(), "migration {name} is empty");
+            assert!(
+                !sql.contains("--> statement-breakpoint"),
+                "migration {name} still contains drizzle breakpoint"
+            );
+        }
+        let names: Vec<&str> = MIGRATIONS.iter().map(|(n, _)| *n).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn generate_keys_produces_valid_ed25519_and_secrets() {
+        let keys = generate_keys();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&keys.policy_key_base64)
+            .expect("base64 policy key");
+        assert_eq!(raw.len(), 32);
+        assert_eq!(keys.policy_pubkey_hex.len(), 64);
+        assert_eq!(keys.service_secret_hex.len(), 64);
+        assert_eq!(keys.audit_hmac_key_hex.len(), 64);
+    }
+
+    #[test]
+    fn secret_tokens_hash_consistently() {
+        let token = generate_secret_token("we");
+        assert!(token.starts_with("we_"));
+        let h = hash_token(&token);
+        assert_eq!(h.len(), 64);
+        assert_eq!(h, hash_token(&token));
+    }
+}
