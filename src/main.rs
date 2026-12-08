@@ -44,6 +44,8 @@ enum Command {
 }
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     #[cfg(windows)]
     warp::client::service::setup_elevation_capture();
 
