@@ -1,3 +1,7 @@
+mod extended;
+
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use clap::{Args, Subcommand};
@@ -8,6 +12,15 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
 use crate::server::control::token_hash::hash_token;
+use extended::{
+    ApiKeyAdminCommand, ApiKeySummary, AuditLogSummary, CaAdminCommand, DomainAdminCommand,
+    DomainSummary, GroupAdminCommand, HostnameRouteSummary, InternalCaSummary, NodeGroupSummary,
+    OpsSnapshotSummary, PolicyAdminCommand, PolicyRuleSummary, PostureAdminCommand,
+    PostureDefinitionSummary, PostureEvaluationSummary, RoleAdminCommand, RoleSummary,
+    RouteAdminCommand, ServeAdminCommand, ServeSummary, SshAdminCommand, SshPolicySummary,
+    SshSessionSummary, SubnetRouteSummary, TagAdminCommand, TagDefinitionSummary,
+    TransferAdminCommand, TransferSummary, TunnelRuleSummary, UserAdminCommand, UserSummary,
+};
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -86,6 +99,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0019_oauth_primary_keys.sql",
         include_str!("../migrations/0019_oauth_primary_keys.sql"),
     ),
+    (
+        "0020_organization_domains.sql",
+        include_str!("../migrations/0020_organization_domains.sql"),
+    ),
 ];
 
 const SYSTEM_USER_ID: &str = "warp-system";
@@ -142,10 +159,75 @@ pub enum AdminCommand {
         #[command(subcommand)]
         command: DeviceAdminCommand,
     },
-    /// Inspect or delete public tunnels
+    /// Inspect, create, or delete public tunnels and routing rules
     Tunnel {
         #[command(subcommand)]
         command: TunnelAdminCommand,
+    },
+    /// Manage subnet and internal hostname routes
+    Route {
+        #[command(subcommand)]
+        command: RouteAdminCommand,
+    },
+    /// Manage private mesh serves
+    Serve {
+        #[command(subcommand)]
+        command: ServeAdminCommand,
+    },
+    /// Manage SSH sessions and access policies
+    Ssh {
+        #[command(subcommand)]
+        command: SshAdminCommand,
+    },
+    /// Manage peer file transfers
+    Transfer {
+        #[command(subcommand)]
+        command: TransferAdminCommand,
+    },
+    /// Manage custom domains
+    Domain {
+        #[command(subcommand)]
+        command: DomainAdminCommand,
+    },
+    /// Manage organization internal CAs
+    Ca {
+        #[command(subcommand)]
+        command: CaAdminCommand,
+    },
+    /// Manage ACL policy rules
+    Policy {
+        #[command(subcommand)]
+        command: PolicyAdminCommand,
+    },
+    /// Manage posture definitions and enforcement
+    Posture {
+        #[command(subcommand)]
+        command: PostureAdminCommand,
+    },
+    /// Manage organization tag definitions
+    Tag {
+        #[command(subcommand)]
+        command: TagAdminCommand,
+    },
+    /// Manage node groups
+    Group {
+        #[command(subcommand)]
+        command: GroupAdminCommand,
+    },
+    /// Manage users
+    User {
+        #[command(subcommand)]
+        command: UserAdminCommand,
+    },
+    /// Manage organization roles
+    Role {
+        #[command(subcommand)]
+        command: RoleAdminCommand,
+    },
+    /// Manage scoped API keys
+    ApiKey {
+        #[command(subcommand)]
+        command: ApiKeyAdminCommand,
     },
     /// Manage device enrollment tokens
     Token {
@@ -177,7 +259,7 @@ pub enum OrgCommand {
         slug: String,
         #[arg(long)]
         id: Option<String>,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         quick_enroll: bool,
     },
     /// Delete an organization by id or slug
@@ -283,6 +365,30 @@ pub enum DeviceAdminCommand {
     Suspend { endpoint_id: String },
     /// Delete a device by endpoint_id
     Delete { endpoint_id: String },
+    /// Attach a tag to a device
+    TagAdd { endpoint_id: String, tag: String },
+    /// Remove a tag from a device
+    TagRemove { endpoint_id: String, tag: String },
+    /// Set a key/value label on a device
+    LabelSet {
+        endpoint_id: String,
+        key: String,
+        value: String,
+    },
+    /// Delete a label key from a device
+    LabelDelete { endpoint_id: String, key: String },
+    /// Enable or disable exit-node routing on a device
+    ExitNode {
+        endpoint_id: String,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Set peer file-send consent mode for a device
+    SendConsent {
+        endpoint_id: String,
+        #[arg(long)]
+        mode: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -294,8 +400,40 @@ pub enum TunnelAdminCommand {
         #[arg(long)]
         active_only: bool,
     },
+    /// Create a public tunnel for an endpoint
+    Create {
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        local_port: i32,
+        #[arg(long, default_value = "https")]
+        protocol: String,
+        #[arg(long)]
+        subdomain: String,
+        #[arg(long)]
+        edge: Option<Uuid>,
+        #[arg(long)]
+        basic_auth_user: Option<String>,
+        #[arg(long, default_value = "bresilla.app")]
+        domain: String,
+    },
     /// Delete a tunnel by UUID
     Delete { id: Uuid },
+    /// Add a path or port routing rule to a tunnel
+    RuleAdd {
+        #[arg(long)]
+        tunnel: Uuid,
+        #[arg(long)]
+        kind: String,
+        #[arg(long = "match")]
+        match_pattern: String,
+        #[arg(long)]
+        target_port: i32,
+        #[arg(long, default_value_t = false)]
+        strip_prefix: bool,
+    },
+    /// Delete a tunnel routing rule by UUID
+    RuleDelete { id: Uuid },
 }
 
 #[derive(Subcommand, Debug)]
@@ -423,6 +561,18 @@ pub struct DeviceSummary {
     pub network_id: Option<Uuid>,
     pub assigned_ip: Option<String>,
     pub membership_status: Option<String>,
+    #[sqlx(skip)]
+    pub tags: Vec<String>,
+    #[sqlx(skip)]
+    pub labels: HashMap<String, String>,
+    #[sqlx(skip)]
+    pub os: Option<String>,
+    #[sqlx(skip)]
+    pub exit_node: bool,
+    #[sqlx(skip)]
+    pub inactivity_ttl: Option<String>,
+    #[sqlx(skip)]
+    pub send_consent: String,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -437,6 +587,7 @@ pub struct TunnelSummary {
     pub subdomain: String,
     pub public_hostname: String,
     pub status: String,
+    pub basic_auth_user: Option<String>,
     pub error_message: Option<String>,
     pub expires_at: Option<String>,
     pub created_at: String,
@@ -462,7 +613,26 @@ pub struct ControlSnapshot {
     pub relays: Vec<RelaySummary>,
     pub devices: Vec<DeviceSummary>,
     pub tunnels: Vec<TunnelSummary>,
+    pub tunnel_rules: Vec<TunnelRuleSummary>,
+    pub serves: Vec<ServeSummary>,
+    pub subnet_routes: Vec<SubnetRouteSummary>,
+    pub hostname_routes: Vec<HostnameRouteSummary>,
+    pub domains: Vec<DomainSummary>,
+    pub internal_cas: Vec<InternalCaSummary>,
+    pub ssh_sessions: Vec<SshSessionSummary>,
+    pub ssh_policies: Vec<SshPolicySummary>,
+    pub transfers: Vec<TransferSummary>,
+    pub tags: Vec<TagDefinitionSummary>,
+    pub node_groups: Vec<NodeGroupSummary>,
+    pub posture_definitions: Vec<PostureDefinitionSummary>,
+    pub posture_evaluations: Vec<PostureEvaluationSummary>,
+    pub users: Vec<UserSummary>,
+    pub roles: Vec<RoleSummary>,
+    pub api_keys: Vec<ApiKeySummary>,
+    pub audit_logs: Vec<AuditLogSummary>,
     pub enrollment_tokens: Vec<EnrollmentTokenSummary>,
+    pub policies: Vec<PolicyRuleSummary>,
+    pub ops: OpsSnapshotSummary,
 }
 
 #[derive(Debug, Serialize)]
@@ -539,15 +709,36 @@ pub async fn run(args: AdminArgs) -> Result<()> {
             })?;
         }
         AdminCommand::Snapshot => {
+            let mut devices = list_devices(&pool, None).await?;
+            extended::enrich_devices(&pool, &mut devices).await?;
             let snapshot = ControlSnapshot {
                 stats: query_stats(&pool).await?,
                 organizations: list_orgs(&pool).await?,
                 networks: list_networks(&pool, None).await?,
                 edges: list_edges(&pool, None).await?,
                 relays: list_relays(&pool, None).await?,
-                devices: list_devices(&pool, None).await?,
+                devices,
                 tunnels: list_tunnels(&pool, None, false).await?,
+                tunnel_rules: extended::list_tunnel_rules(&pool).await?,
+                serves: extended::list_serves(&pool).await?,
+                subnet_routes: extended::list_subnet_routes(&pool).await?,
+                hostname_routes: extended::list_hostname_routes(&pool).await?,
+                domains: extended::list_domains(&pool).await?,
+                internal_cas: extended::list_internal_cas(&pool).await?,
+                ssh_sessions: extended::list_ssh_sessions(&pool).await?,
+                ssh_policies: extended::list_ssh_policies(&pool).await?,
+                transfers: extended::list_transfers(&pool).await?,
+                tags: extended::list_tags(&pool).await?,
+                node_groups: extended::list_node_groups(&pool).await?,
+                posture_definitions: extended::list_posture_definitions(&pool).await?,
+                posture_evaluations: extended::list_posture_evaluations(&pool).await?,
+                users: extended::list_users(&pool).await?,
+                roles: extended::list_roles(&pool).await?,
+                api_keys: extended::list_api_keys(&pool).await?,
+                audit_logs: extended::list_audit_logs(&pool).await?,
                 enrollment_tokens: list_tokens(&pool, None).await?,
+                policies: extended::list_policies(&pool).await?,
+                ops: extended::query_ops_summary(&pool).await?,
             };
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
         }
@@ -557,6 +748,19 @@ pub async fn run(args: AdminArgs) -> Result<()> {
         AdminCommand::Relay { command } => run_relay(&pool, command, json).await?,
         AdminCommand::Device { command } => run_device(&pool, command, json).await?,
         AdminCommand::Tunnel { command } => run_tunnel(&pool, command, json).await?,
+        AdminCommand::Route { command } => extended::run_route(&pool, command, json).await?,
+        AdminCommand::Serve { command } => extended::run_serve(&pool, command, json).await?,
+        AdminCommand::Ssh { command } => extended::run_ssh(&pool, command, json).await?,
+        AdminCommand::Transfer { command } => extended::run_transfer(&pool, command, json).await?,
+        AdminCommand::Domain { command } => extended::run_domain(&pool, command, json).await?,
+        AdminCommand::Ca { command } => extended::run_ca(&pool, command, json).await?,
+        AdminCommand::Policy { command } => extended::run_policy(&pool, command, json).await?,
+        AdminCommand::Posture { command } => extended::run_posture(&pool, command, json).await?,
+        AdminCommand::Tag { command } => extended::run_tag(&pool, command, json).await?,
+        AdminCommand::Group { command } => extended::run_group(&pool, command, json).await?,
+        AdminCommand::User { command } => extended::run_user(&pool, command, json).await?,
+        AdminCommand::Role { command } => extended::run_role(&pool, command, json).await?,
+        AdminCommand::ApiKey { command } => extended::run_api_key(&pool, command, json).await?,
         AdminCommand::Token { command } => run_token(&pool, command, json).await?,
         AdminCommand::Audit {
             command: AuditAdminCommand::Verify { org },
@@ -875,28 +1079,28 @@ async fn list_tunnels(
     let sql = match (org_id.is_some(), active_only) {
         (true, true) => {
             "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
-                    subdomain, public_hostname, status, error_message, \
+                    subdomain, public_hostname, status, basic_auth_user, error_message, \
                     to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
                     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
              FROM tunnels WHERE organization_id = $1 AND status = 'active' ORDER BY created_at DESC"
         }
         (true, false) => {
             "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
-                    subdomain, public_hostname, status, error_message, \
+                    subdomain, public_hostname, status, basic_auth_user, error_message, \
                     to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
                     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
              FROM tunnels WHERE organization_id = $1 ORDER BY created_at DESC"
         }
         (false, true) => {
             "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
-                    subdomain, public_hostname, status, error_message, \
+                    subdomain, public_hostname, status, basic_auth_user, error_message, \
                     to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
                     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
              FROM tunnels WHERE status = 'active' ORDER BY created_at DESC"
         }
         (false, false) => {
             "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
-                    subdomain, public_hostname, status, error_message, \
+                    subdomain, public_hostname, status, basic_auth_user, error_message, \
                     to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
                     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
              FROM tunnels ORDER BY created_at DESC"
@@ -1267,7 +1471,8 @@ async fn run_device(pool: &PgPool, command: DeviceAdminCommand, json: bool) -> R
                 Some(ref o) => Some(resolve_org_id(pool, o).await?),
                 None => None,
             };
-            let rows = list_devices(pool, org_id.as_deref()).await?;
+            let mut rows = list_devices(pool, org_id.as_deref()).await?;
+            extended::enrich_devices(pool, &mut rows).await?;
             print_output(json, &rows, || {
                 for r in &rows {
                     println!(
@@ -1322,6 +1527,31 @@ async fn run_device(pool: &PgPool, command: DeviceAdminCommand, json: bool) -> R
             let out = serde_json::json!({ "deleted": endpoint_id });
             print_output(json, &out, || println!("deleted device {endpoint_id}"))?;
         }
+        DeviceAdminCommand::TagAdd { endpoint_id, tag } => {
+            extended::run_device_tag_add(pool, endpoint_id, tag, json).await?;
+        }
+        DeviceAdminCommand::TagRemove { endpoint_id, tag } => {
+            extended::run_device_tag_remove(pool, endpoint_id, tag, json).await?;
+        }
+        DeviceAdminCommand::LabelSet {
+            endpoint_id,
+            key,
+            value,
+        } => {
+            extended::run_device_label_set(pool, endpoint_id, key, value, json).await?;
+        }
+        DeviceAdminCommand::LabelDelete { endpoint_id, key } => {
+            extended::run_device_label_delete(pool, endpoint_id, key, json).await?;
+        }
+        DeviceAdminCommand::ExitNode {
+            endpoint_id,
+            enabled,
+        } => {
+            extended::run_device_exit_node(pool, endpoint_id, enabled, json).await?;
+        }
+        DeviceAdminCommand::SendConsent { endpoint_id, mode } => {
+            extended::run_device_send_consent(pool, endpoint_id, mode, json).await?;
+        }
     }
     Ok(())
 }
@@ -1343,6 +1573,28 @@ async fn run_tunnel(pool: &PgPool, command: TunnelAdminCommand, json: bool) -> R
                 }
             })?;
         }
+        TunnelAdminCommand::Create {
+            endpoint,
+            local_port,
+            protocol,
+            subdomain,
+            edge,
+            basic_auth_user,
+            domain,
+        } => {
+            extended::run_tunnel_create(
+                pool,
+                endpoint,
+                local_port,
+                protocol,
+                subdomain,
+                edge,
+                basic_auth_user,
+                domain,
+                json,
+            )
+            .await?;
+        }
         TunnelAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM tunnels WHERE id = $1")
                 .bind(id)
@@ -1350,6 +1602,27 @@ async fn run_tunnel(pool: &PgPool, command: TunnelAdminCommand, json: bool) -> R
                 .await?;
             let out = serde_json::json!({ "deleted": id });
             print_output(json, &out, || println!("deleted tunnel {id}"))?;
+        }
+        TunnelAdminCommand::RuleAdd {
+            tunnel,
+            kind,
+            match_pattern,
+            target_port,
+            strip_prefix,
+        } => {
+            extended::run_tunnel_rule_add(
+                pool,
+                tunnel,
+                kind,
+                match_pattern,
+                target_port,
+                strip_prefix,
+                json,
+            )
+            .await?;
+        }
+        TunnelAdminCommand::RuleDelete { id } => {
+            extended::run_tunnel_rule_delete(pool, id, json).await?;
         }
     }
     Ok(())
@@ -1441,7 +1714,7 @@ mod tests {
 
     #[test]
     fn embedded_migrations_are_ordered_and_clean() {
-        assert_eq!(MIGRATIONS.len(), 19);
+        assert_eq!(MIGRATIONS.len(), 20);
         for (name, sql) in MIGRATIONS {
             assert!(!sql.trim().is_empty(), "migration {name} is empty");
             assert!(

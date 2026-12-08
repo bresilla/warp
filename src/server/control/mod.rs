@@ -1,7 +1,7 @@
 mod admin;
 mod audit;
 mod auth;
-mod ca_crypto;
+pub mod ca_crypto;
 pub mod config;
 mod connectivity_relay;
 mod db;
