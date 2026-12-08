@@ -2,10 +2,10 @@
 
 use std::net::IpAddr;
 
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::server::control::pg_inet;
+use crate::server::control::db;
 
 pub const PRESENCE_CHANNEL: &str = "warp:device_presence";
 
@@ -16,7 +16,7 @@ struct DeviceRow {
     network_id: Uuid,
 }
 
-async fn load_device(pool: &PgPool, endpoint_id: &str) -> anyhow::Result<Option<DeviceRow>> {
+async fn load_device(pool: &SqlitePool, endpoint_id: &str) -> anyhow::Result<Option<DeviceRow>> {
     let org: Option<String> =
         sqlx::query_scalar("SELECT organization_id FROM devices WHERE endpoint_id = $1")
             .bind(endpoint_id)
@@ -27,7 +27,7 @@ async fn load_device(pool: &PgPool, endpoint_id: &str) -> anyhow::Result<Option<
         return Ok(None);
     };
 
-    let network_id: Option<Uuid> = sqlx::query_scalar(
+    let network_id_str: Option<String> = sqlx::query_scalar(
         "SELECT network_id FROM network_memberships \
          WHERE endpoint_id = $1 AND status = 'active' \
          ORDER BY first_seen ASC LIMIT 1",
@@ -36,27 +36,32 @@ async fn load_device(pool: &PgPool, endpoint_id: &str) -> anyhow::Result<Option<
     .fetch_optional(pool)
     .await?;
 
+    let network_id = match network_id_str {
+        Some(raw) => Some(Uuid::parse_str(&raw)?),
+        None => None,
+    };
+
     Ok(network_id.map(|network_id| DeviceRow {
         organization_id,
         network_id,
     }))
 }
 
-fn ip_to_pg(ip: IpAddr) -> pg_inet::PgIp {
+fn ip_to_text(ip: IpAddr) -> String {
     match ip {
-        IpAddr::V4(v4) => pg_inet::pg_host(v4),
+        IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4() {
-                pg_inet::pg_host(v4)
+                v4.to_string()
             } else {
-                pg_inet::PgIp::new(ip, 128).expect("host /128")
+                v6.to_string()
             }
         }
     }
 }
 
 pub async fn emit_presence_changed(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     endpoint_id: &str,
 ) -> anyhow::Result<()> {
@@ -66,7 +71,7 @@ pub async fn emit_presence_changed(
     })
     .to_string();
 
-    sqlx::query("SELECT pg_notify($1, $2)")
+    sqlx::query("INSERT INTO _warp_events (channel, payload) VALUES ($1, $2)")
         .bind(PRESENCE_CHANNEL)
         .bind(payload)
         .execute(pool)
@@ -75,12 +80,12 @@ pub async fn emit_presence_changed(
 }
 
 async fn insert_presence_event(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: &str,
     organization_id: &str,
     network_id: Uuid,
     event: &str,
-    public_ip: Option<pg_inet::PgIp>,
+    public_ip: Option<&str>,
 ) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO device_presence_events (endpoint_id, organization_id, network_id, event, public_ip) \
@@ -88,7 +93,7 @@ async fn insert_presence_event(
     )
     .bind(endpoint_id)
     .bind(organization_id)
-    .bind(network_id)
+    .bind(network_id.to_string())
     .bind(event)
     .bind(public_ip)
     .execute(pool)
@@ -97,7 +102,7 @@ async fn insert_presence_event(
 }
 
 pub async fn mark_agent_connected(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: &str,
     public_ip: Option<IpAddr>,
 ) -> anyhow::Result<()> {
@@ -105,16 +110,18 @@ pub async fn mark_agent_connected(
         return Ok(());
     };
 
-    let pg_ip = public_ip.map(ip_to_pg);
+    let ip_text = public_ip.map(ip_to_text);
+    let now = db::now_rfc3339();
 
     sqlx::query(crate::server::control::device_expiry_sql::SLIDE_ON_CONNECT)
         .bind(endpoint_id)
-        .bind(pg_ip)
+        .bind(ip_text.as_deref())
         .execute(pool)
         .await?;
 
-    sqlx::query("UPDATE network_memberships SET last_seen = now() WHERE endpoint_id = $1")
+    sqlx::query("UPDATE network_memberships SET last_seen = $2 WHERE endpoint_id = $1")
         .bind(endpoint_id)
+        .bind(&now)
         .execute(pool)
         .await?;
 
@@ -124,7 +131,7 @@ pub async fn mark_agent_connected(
         &device.organization_id,
         device.network_id,
         "connected",
-        pg_ip,
+        ip_text.as_deref(),
     )
     .await?;
 
@@ -137,7 +144,7 @@ pub async fn mark_agent_connected(
 /// presence if that WebSocket session is still the current one (avoids a
 /// reconnect race where an older session's cleanup flips a live agent offline).
 pub async fn mark_agent_disconnected(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: &str,
     session_connected_at_micros: Option<i64>,
 ) -> anyhow::Result<()> {
@@ -145,25 +152,30 @@ pub async fn mark_agent_disconnected(
         return Ok(());
     };
 
+    let now = db::now_rfc3339();
     let updated = if let Some(connected_at_micros) = session_connected_at_micros {
+        let connected_at_str = jiff::Timestamp::from_microsecond(connected_at_micros)
+            .ok()
+            .map(|ts| ts.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
         sqlx::query(
             "UPDATE devices \
-             SET agent_connected = false, disconnected_at = now() \
-             WHERE endpoint_id = $1 AND agent_connected \
-               AND connected_at IS NOT DISTINCT FROM \
-                   to_timestamp($2::double precision / 1000000.0)",
+             SET agent_connected = 0, disconnected_at = $2 \
+             WHERE endpoint_id = $1 AND agent_connected = 1 \
+               AND connected_at IS $3",
         )
         .bind(endpoint_id)
-        .bind(connected_at_micros)
+        .bind(&now)
+        .bind(connected_at_str)
         .execute(pool)
         .await?
     } else {
         sqlx::query(
             "UPDATE devices \
-             SET agent_connected = false, disconnected_at = now() \
-             WHERE endpoint_id = $1 AND agent_connected",
+             SET agent_connected = 0, disconnected_at = $2 \
+             WHERE endpoint_id = $1 AND agent_connected = 1",
         )
         .bind(endpoint_id)
+        .bind(&now)
         .execute(pool)
         .await?
     };
@@ -189,14 +201,16 @@ pub async fn mark_agent_disconnected(
     Ok(())
 }
 
-pub async fn record_heartbeat(pool: &PgPool, endpoint_id: &str) -> anyhow::Result<()> {
+pub async fn record_heartbeat(pool: &SqlitePool, endpoint_id: &str) -> anyhow::Result<()> {
     let _result = sqlx::query(crate::server::control::device_expiry_sql::SLIDE_ON_HEARTBEAT)
         .bind(endpoint_id)
         .execute(pool)
         .await?;
 
-    sqlx::query("UPDATE network_memberships SET last_seen = now() WHERE endpoint_id = $1")
+    let now = db::now_rfc3339();
+    sqlx::query("UPDATE network_memberships SET last_seen = $2 WHERE endpoint_id = $1")
         .bind(endpoint_id)
+        .bind(&now)
         .execute(pool)
         .await?;
 
@@ -204,32 +218,35 @@ pub async fn record_heartbeat(pool: &PgPool, endpoint_id: &str) -> anyhow::Resul
 }
 
 pub async fn set_public_ip(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: &str,
     public_ip: IpAddr,
 ) -> anyhow::Result<()> {
-    let pg_ip = ip_to_pg(public_ip);
+    let ip_text = ip_to_text(public_ip);
     sqlx::query("UPDATE devices SET public_ip = $2 WHERE endpoint_id = $1")
         .bind(endpoint_id)
-        .bind(pg_ip)
+        .bind(&ip_text)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-pub async fn sweep_stale_connections(pool: &PgPool) -> anyhow::Result<()> {
+pub async fn sweep_stale_connections(pool: &SqlitePool) -> anyhow::Result<()> {
     // NULL last_heartbeat_at never compares true in `<`, so include it explicitly.
+    let now = db::now_rfc3339();
+    let cutoff = db::offset_rfc3339(-HEARTBEAT_STALE_SECS);
     let rows: Vec<(String, String)> = sqlx::query_as(
         "UPDATE devices \
-         SET agent_connected = false, disconnected_at = now() \
-         WHERE agent_connected \
+         SET agent_connected = 0, disconnected_at = $1 \
+         WHERE agent_connected = 1 \
            AND ( \
              last_heartbeat_at IS NULL \
-             OR last_heartbeat_at < now() - make_interval(secs => $1) \
+             OR last_heartbeat_at < $2 \
            ) \
          RETURNING endpoint_id, organization_id",
     )
-    .bind(HEARTBEAT_STALE_SECS as f64)
+    .bind(&now)
+    .bind(&cutoff)
     .fetch_all(pool)
     .await?;
 

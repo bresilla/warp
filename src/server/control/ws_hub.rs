@@ -3,7 +3,7 @@
 use crate::server::common::ws::ServerMsg;
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -142,7 +142,7 @@ impl WsHub {
     pub async fn notify_network_changed(
         &self,
         network_id: Uuid,
-        pool: &PgPool,
+        pool: &SqlitePool,
         policy_key: &SigningKey,
     ) {
         let Some(set) = self.inner.by_network.get(&network_id) else {
@@ -180,7 +180,7 @@ impl WsHub {
     pub async fn notify_org_changed(
         &self,
         organization_id: &str,
-        pool: &PgPool,
+        pool: &SqlitePool,
         policy_key: &SigningKey,
     ) {
         let Some(set) = self.inner.by_org.get(organization_id) else {

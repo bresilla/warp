@@ -174,9 +174,10 @@ async fn validate_network_handler(
         return *resp;
     }
 
+    let network_id_str = network_id.to_string();
     let row: Option<(String, i64)> =
         match sqlx::query_as("SELECT organization_id, version FROM networks WHERE id = $1")
-            .bind(network_id)
+            .bind(&network_id_str)
             .fetch_optional(&state.pool)
             .await
         {
@@ -191,19 +192,18 @@ async fn validate_network_handler(
         return (StatusCode::NOT_FOUND, "network not found").into_response();
     };
 
-    let device_count: (i64,) = match sqlx::query_as(
-        "SELECT COUNT(*)::bigint FROM network_memberships WHERE network_id = $1",
-    )
-    .bind(network_id)
-    .fetch_one(&state.pool)
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(?e, "db error counting devices");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
-        }
-    };
+    let device_count: (i64,) =
+        match sqlx::query_as("SELECT COUNT(*) FROM network_memberships WHERE network_id = $1")
+            .bind(&network_id_str)
+            .fetch_one(&state.pool)
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(?e, "db error counting devices");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+            }
+        };
 
     (
         StatusCode::OK,

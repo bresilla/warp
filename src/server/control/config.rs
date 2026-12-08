@@ -27,8 +27,12 @@ pub struct Args {
     #[arg(long, env = "WARP_POLICY_KEY")]
     pub policy_key_env: Option<String>,
 
-    /// Postgres URL, e.g. postgres://user:pass@host/db
-    #[arg(long, env = "DATABASE_URL")]
+    /// SQLite database path or URL, e.g. sqlite:///var/lib/warp/warp.db?mode=rwc
+    #[arg(
+        long,
+        env = "DATABASE_URL",
+        default_value = "sqlite:///var/lib/warp/warp.db?mode=rwc"
+    )]
     pub database_url: SecretString,
 
     /// Path to policy signing key file when WARP_POLICY_KEY env is unset (dev only).

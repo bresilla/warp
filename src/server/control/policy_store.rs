@@ -4,32 +4,32 @@ use crate::server::common::policy::{
 };
 use crate::server::common::posture::PostureEnforcementConfig;
 use ed25519_dalek::{Signer, SigningKey};
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
 struct Row {
-    src_selector: sqlx::types::Json<Selector>,
-    dst_selector: sqlx::types::Json<Selector>,
+    src_selector: String,
+    dst_selector: String,
     action: String,
-    ports: sqlx::types::Json<Vec<crate::server::common::policy::PortRange>>,
+    ports: String,
     protocol: Option<String>,
     priority: i32,
     order_index: i32,
     enabled: bool,
     slug: Option<String>,
-    src_posture: Option<sqlx::types::Json<Vec<String>>>,
+    src_posture: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
 struct SshRow {
-    src_selector: sqlx::types::Json<Selector>,
-    dst_selector: sqlx::types::Json<Selector>,
+    src_selector: String,
+    dst_selector: String,
     action: String,
-    users: sqlx::types::Json<Vec<String>>,
+    users: String,
     record: bool,
-    recorder: Option<sqlx::types::Json<Selector>>,
+    recorder: Option<String>,
     enforce_recorder: bool,
     check_period_secs: Option<i64>,
     priority: i32,
@@ -38,7 +38,7 @@ struct SshRow {
 #[derive(sqlx::FromRow)]
 struct PostureDefinitionRow {
     name: String,
-    assertions: sqlx::types::Json<Vec<String>>,
+    assertions: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -48,19 +48,20 @@ struct NetworkAclMeta {
 }
 
 pub async fn load_network_bundle(
-    pool: &PgPool,
+    pool: &SqlitePool,
     signing_key: &SigningKey,
     network_id: Uuid,
     version: u64,
 ) -> anyhow::Result<PolicyBundle> {
+    let network_id_str = network_id.to_string();
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT src_selector, dst_selector, action, ports, protocol, priority, \
                 order_index, enabled, slug, src_posture \
          FROM policies \
-         WHERE network_id = $1 AND enabled = true \
+         WHERE network_id = $1 AND enabled = 1 \
          ORDER BY order_index ASC, priority ASC",
     )
-    .bind(network_id)
+    .bind(&network_id_str)
     .fetch_all(pool)
     .await?;
 
@@ -69,18 +70,18 @@ pub async fn load_network_bundle(
                 enforce_recorder, check_period_secs, priority \
          FROM ssh_policies WHERE network_id = $1 ORDER BY priority DESC",
     )
-    .bind(network_id)
+    .bind(&network_id_str)
     .fetch_all(pool)
     .await?;
 
     let meta: NetworkAclMeta =
         sqlx::query_as("SELECT default_action, icmp_policy FROM networks WHERE id = $1")
-            .bind(network_id)
+            .bind(&network_id_str)
             .fetch_one(pool)
             .await?;
 
     let org_id: String = sqlx::query_scalar("SELECT organization_id FROM networks WHERE id = $1")
-        .bind(network_id)
+        .bind(&network_id_str)
         .fetch_one(pool)
         .await?;
 
@@ -100,7 +101,7 @@ pub async fn load_network_bundle(
 }
 
 pub async fn load_org_bundle(
-    pool: &PgPool,
+    pool: &SqlitePool,
     signing_key: &SigningKey,
     organization_id: &str,
     version: u64,
@@ -109,7 +110,7 @@ pub async fn load_org_bundle(
         "SELECT src_selector, dst_selector, action, ports, protocol, priority, \
                 order_index, enabled, slug, src_posture \
          FROM policies \
-         WHERE organization_id = $1 AND network_id IS NULL AND enabled = true \
+         WHERE organization_id = $1 AND network_id IS NULL AND enabled = 1 \
          ORDER BY order_index ASC, priority ASC",
     )
     .bind(organization_id)
@@ -156,7 +157,7 @@ struct PostureMetadata {
 
 /// Load posture defs + settings with inheritance: network ← org ← empty/defaults.
 async fn load_posture_metadata(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     network_id: Option<Uuid>,
 ) -> anyhow::Result<PostureMetadata> {
@@ -172,7 +173,10 @@ async fn load_posture_metadata(
 
     let mut postures: HashMap<String, Vec<String>> = org_defs
         .into_iter()
-        .map(|d| (d.name, d.assertions.0))
+        .map(|d| {
+            let assertions: Vec<String> = serde_json::from_str(&d.assertions).unwrap_or_default();
+            (d.name, assertions)
+        })
         .collect();
 
     if let Some(nid) = network_id {
@@ -181,12 +185,13 @@ async fn load_posture_metadata(
              WHERE organization_id = $1 AND network_id = $2",
         )
         .bind(organization_id)
-        .bind(nid)
+        .bind(nid.to_string())
         .fetch_all(pool)
         .await
         .unwrap_or_default();
         for d in net_defs {
-            postures.insert(d.name, d.assertions.0);
+            let assertions: Vec<String> = serde_json::from_str(&d.assertions).unwrap_or_default();
+            postures.insert(d.name, assertions);
         }
     }
 
@@ -208,7 +213,7 @@ async fn load_posture_metadata(
 
     let (default_src_posture, posture_enforcement) = match settings {
         Some(s) => {
-            let default_src_posture = s.default_src_posture.0.clone();
+            let default_src_posture = s.default_src_posture.clone();
             (
                 default_src_posture,
                 Some(crate::server::control::posture::to_enforcement(s)),
@@ -237,17 +242,26 @@ fn sign_bundle(
     default_src_posture: Vec<String>,
     posture_enforcement: Option<PostureEnforcementConfig>,
 ) -> anyhow::Result<PolicyBundle> {
-    let rules = rows
-        .into_iter()
-        .map(|r| PolicyRule {
-            src: r.src_selector.0,
-            dst: r.dst_selector.0,
+    let mut rules = Vec::with_capacity(rows.len());
+    for r in rows {
+        let src: Selector = serde_json::from_str(&r.src_selector)?;
+        let dst: Selector = serde_json::from_str(&r.dst_selector)?;
+        let ports: Vec<crate::server::common::policy::PortRange> =
+            serde_json::from_str(&r.ports).unwrap_or_default();
+        let explicit_posture: Vec<String> = r
+            .src_posture
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        rules.push(PolicyRule {
+            src,
+            dst,
             action: if r.action == "allow" {
                 Action::Allow
             } else {
                 Action::Deny
             },
-            ports: r.ports.0,
+            ports,
             protocol: r.protocol.and_then(|p| match p.as_str() {
                 "tcp" => Some(Protocol::Tcp),
                 "udp" => Some(Protocol::Udp),
@@ -261,16 +275,13 @@ fn sign_bundle(
             scope,
             enabled: r.enabled,
             slug: r.slug,
-            src_posture: {
-                let explicit = r.src_posture.map(|j| j.0).unwrap_or_default();
-                if explicit.is_empty() {
-                    default_src_posture.clone()
-                } else {
-                    explicit
-                }
+            src_posture: if explicit_posture.is_empty() {
+                default_src_posture.clone()
+            } else {
+                explicit_posture
             },
-        })
-        .collect::<Vec<_>>();
+        });
+    }
 
     let ssh_rules = ssh_rows
         .into_iter()
@@ -281,13 +292,20 @@ fn sign_bundle(
                 "deny" => SshAction::Deny,
                 _ => return None,
             };
+            let src: Selector = serde_json::from_str(&r.src_selector).ok()?;
+            let dst: Selector = serde_json::from_str(&r.dst_selector).ok()?;
+            let users: Vec<String> = serde_json::from_str(&r.users).unwrap_or_default();
+            let recorder: Option<Selector> = r
+                .recorder
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
             Some(SshPolicyRule {
-                src: r.src_selector.0,
-                dst: r.dst_selector.0,
+                src,
+                dst,
                 action,
-                users: r.users.0,
+                users,
                 record: r.record,
-                recorder: r.recorder.map(|j| j.0),
+                recorder,
                 enforce_recorder: r.enforce_recorder,
                 check_period_secs: r.check_period_secs.map(|s| s as u64),
                 priority: r.priority,

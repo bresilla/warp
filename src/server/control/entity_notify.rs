@@ -1,11 +1,11 @@
-//! Dashboard live updates for tunnels, serves, and edges via Postgres NOTIFY.
+//! Dashboard live updates for tunnels, serves, and edges via SQLite events.
 
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 
 pub const ENTITY_CHANNEL: &str = "warp:entity_changed";
 
 pub async fn emit_entity_changed(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     kind: &str,
     entity_id: &str,
@@ -19,7 +19,7 @@ pub async fn emit_entity_changed(
     })
     .to_string();
 
-    sqlx::query("SELECT pg_notify($1, $2)")
+    sqlx::query("INSERT INTO _warp_events (channel, payload) VALUES ($1, $2)")
         .bind(ENTITY_CHANNEL)
         .bind(payload)
         .execute(pool)
@@ -28,7 +28,7 @@ pub async fn emit_entity_changed(
 }
 
 pub async fn emit_tunnel_changed(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     network_id: &str,
     tunnel_id: &str,
@@ -37,7 +37,7 @@ pub async fn emit_tunnel_changed(
 }
 
 pub async fn emit_serve_changed(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     network_id: &str,
     serve_id: &str,
@@ -46,7 +46,7 @@ pub async fn emit_serve_changed(
 }
 
 pub async fn emit_edge_changed(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     edge_id: &str,
 ) -> anyhow::Result<()> {
@@ -54,7 +54,7 @@ pub async fn emit_edge_changed(
 }
 
 pub async fn emit_relay_changed(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     relay_id: &str,
 ) -> anyhow::Result<()> {
@@ -62,37 +62,37 @@ pub async fn emit_relay_changed(
 }
 
 /// Resolve org+network for a tunnel and notify.
-pub async fn notify_tunnel_status(pool: &PgPool, tunnel_id: &str) -> anyhow::Result<()> {
-    let row: Option<(String, uuid::Uuid)> = sqlx::query_as(
+pub async fn notify_tunnel_status(pool: &SqlitePool, tunnel_id: &str) -> anyhow::Result<()> {
+    let row: Option<(String, String)> = sqlx::query_as(
         "SELECT d.organization_id, t.network_id \
          FROM tunnels t \
          JOIN devices d ON d.endpoint_id = t.endpoint_id \
-         WHERE t.id = $1::uuid",
+         WHERE t.id = $1",
     )
     .bind(tunnel_id)
     .fetch_optional(pool)
     .await?;
 
     if let Some((org_id, network_id)) = row {
-        emit_tunnel_changed(pool, &org_id, &network_id.to_string(), tunnel_id).await?;
+        emit_tunnel_changed(pool, &org_id, &network_id, tunnel_id).await?;
     }
     Ok(())
 }
 
 /// Resolve org+network for a serve and notify.
-pub async fn notify_serve_status(pool: &PgPool, serve_id: &str) -> anyhow::Result<()> {
-    let row: Option<(String, uuid::Uuid)> = sqlx::query_as(
+pub async fn notify_serve_status(pool: &SqlitePool, serve_id: &str) -> anyhow::Result<()> {
+    let row: Option<(String, String)> = sqlx::query_as(
         "SELECT d.organization_id, s.network_id \
          FROM serves s \
          JOIN devices d ON d.endpoint_id = s.endpoint_id \
-         WHERE s.id = $1::uuid",
+         WHERE s.id = $1",
     )
     .bind(serve_id)
     .fetch_optional(pool)
     .await?;
 
     if let Some((org_id, network_id)) = row {
-        emit_serve_changed(pool, &org_id, &network_id.to_string(), serve_id).await?;
+        emit_serve_changed(pool, &org_id, &network_id, serve_id).await?;
     }
     Ok(())
 }

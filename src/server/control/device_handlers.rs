@@ -35,15 +35,17 @@ pub async fn get_device_labels_handler(
         Err(AuthError(c, m)) => return (c, m).into_response(),
     };
 
-    let row: Option<(Value,)> = sqlx::query_as("SELECT labels FROM devices WHERE endpoint_id = $1")
-        .bind(&auth.endpoint_id)
-        .fetch_optional(&state.pool)
-        .await
-        .unwrap_or(None);
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT labels FROM devices WHERE endpoint_id = $1")
+            .bind(&auth.endpoint_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
 
-    let Some((labels,)) = row else {
+    let Some((labels_str,)) = row else {
         return (StatusCode::NOT_FOUND, "device not found").into_response();
     };
+    let labels: Value = serde_json::from_str(&labels_str).unwrap_or_default();
 
     (StatusCode::OK, Json(normalize_labels(&labels))).into_response()
 }
@@ -104,7 +106,7 @@ pub async fn patch_device_expiry_handler(
 
     let result = sqlx::query(
         "UPDATE devices \
-         SET inactivity_ttl = $1::bigint * interval '1 second', \
+         SET inactivity_ttl = $1, \
              expired_at = NULL \
          WHERE endpoint_id = $2 AND organization_id = $3",
     )
@@ -138,7 +140,7 @@ pub async fn merge_device_labels(
     organization_id: &str,
     patch: &HashMap<String, Option<String>>,
 ) -> Result<HashMap<String, String>, (StatusCode, String)> {
-    let row: Option<(Value,)> = sqlx::query_as(
+    let row: Option<(String,)> = sqlx::query_as(
         "SELECT labels FROM devices WHERE endpoint_id = $1 AND organization_id = $2",
     )
     .bind(endpoint_id)
@@ -147,15 +149,16 @@ pub async fn merge_device_labels(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
 
-    let Some((existing,)) = row else {
+    let Some((existing_str,)) = row else {
         return Err((StatusCode::NOT_FOUND, "device not found".into()));
     };
+    let existing: Value = serde_json::from_str(&existing_str).unwrap_or_default();
 
     let merged = merge_labels(&normalize_labels(&existing), patch);
-    let labels_json = labels_to_json(&merged);
+    let labels_json = labels_to_json(&merged).to_string();
 
     sqlx::query("UPDATE devices SET labels = $1 WHERE endpoint_id = $2")
-        .bind(labels_json)
+        .bind(&labels_json)
         .bind(endpoint_id)
         .execute(&state.pool)
         .await
@@ -275,7 +278,7 @@ fn normalize_tag_name(raw: &str) -> String {
 }
 
 async fn list_device_tags(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::SqlitePool,
     endpoint_id: &str,
 ) -> Result<Vec<String>, (StatusCode, String)> {
     let rows: Vec<(String,)> =
@@ -288,7 +291,7 @@ async fn list_device_tags(
 }
 
 async fn assert_device_can_assign_tags(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::SqlitePool,
     organization_id: &str,
     endpoint_id: &str,
     tags: &[String],
@@ -301,7 +304,7 @@ async fn assert_device_can_assign_tags(
     let held: std::collections::HashSet<String> = held.into_iter().map(|(t,)| t).collect();
 
     for tag in tags {
-        let owners: Option<(serde_json::Value,)> = sqlx::query_as(
+        let owners: Option<(String,)> = sqlx::query_as(
             "SELECT owners FROM tag_definitions WHERE organization_id = $1 AND name = $2",
         )
         .bind(organization_id)
@@ -310,13 +313,13 @@ async fn assert_device_can_assign_tags(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
 
-        let Some((owners_json,)) = owners else {
+        let Some((owners_str,)) = owners else {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("unknown tag definition: {tag}"),
             ));
         };
-        let owners: Vec<String> = serde_json::from_value(owners_json).unwrap_or_default();
+        let owners: Vec<String> = serde_json::from_str(&owners_str).unwrap_or_default();
         let allowed = owners.iter().any(|owner| {
             if let Some(parent) = owner.strip_prefix("tag:") {
                 held.contains(&normalize_tag_name(parent))
@@ -335,7 +338,7 @@ async fn assert_device_can_assign_tags(
 }
 
 async fn apply_device_tag_changes(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::SqlitePool,
     audit: &crate::server::audit::AuditEmitter,
     endpoint_id: &str,
     organization_id: &str,
@@ -407,7 +410,7 @@ pub fn resolve_expires_in_input(raw: Option<&str>) -> Result<Option<i64>, &'stat
 }
 
 pub async fn resolve_enroll_expires_in(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::SqlitePool,
     organization_id: &str,
     requested: Option<&str>,
 ) -> Result<Option<i64>, (StatusCode, String)> {
@@ -416,27 +419,32 @@ pub async fn resolve_enroll_expires_in(
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()));
     }
 
-    let org_default: Option<(Option<String>, Option<bool>)> = sqlx::query_as(
-        "SELECT \
-           settings->'machines'->'autoCleanup'->>'inactivityAfter', \
-           COALESCE((settings->'machines'->'autoCleanup'->>'enabled')::boolean, false) \
-         FROM organization WHERE id = $1",
-    )
-    .bind(organization_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+    let settings_row: Option<(String,)> =
+        sqlx::query_as("SELECT settings FROM organization WHERE id = $1")
+            .bind(organization_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
 
-    let Some((inactivity_after, enabled)) = org_default else {
+    let Some((settings_str,)) = settings_row else {
         return Ok(None);
     };
-    if !enabled.unwrap_or(false) {
+    let settings: Value = serde_json::from_str(&settings_str).unwrap_or_default();
+    let ac = settings.pointer("/machines/autoCleanup");
+    let enabled = ac
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !enabled {
         return Ok(None);
     }
-    let Some(raw) = inactivity_after else {
+    let Some(raw) = ac
+        .and_then(|v| v.get("inactivityAfter"))
+        .and_then(|v| v.as_str())
+    else {
         return Ok(None);
     };
-    resolve_expires_in_input(Some(&raw)).map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()))
+    resolve_expires_in_input(Some(raw)).map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()))
 }
 
 #[cfg(test)]

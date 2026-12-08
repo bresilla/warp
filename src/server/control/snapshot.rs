@@ -3,44 +3,108 @@ use crate::server::common::{
     Ipv6PeerEntry, NetworkMembershipSnapshot, PeerEntry, RelayPolicy, SplitTunnelMode, SubnetRoute,
     TunnelConfig,
 };
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::server::control::pg_inet::{self, PgIp};
+use crate::server::control::pg_inet;
 use crate::server::control::relay_map::{self, RelayRow};
 
-type EndpointRow = (String, bool, i64, serde_json::Value, Option<i64>);
+type EndpointRow = (
+    String,
+    bool,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+);
 
-/// url, region, auth_token, organization_id, status
-type RelayDbRow = (String, String, Option<String>, Option<String>, String);
+/// url, region, identity_json, organization_id, status
+type RelayDbRow = (String, String, String, Option<String>, String);
+
+fn parse_ttl_secs(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        return (secs > 0).then_some(secs);
+    }
+    crate::server::control::device_handlers::resolve_expires_in_input(Some(trimmed))
+        .ok()
+        .flatten()
+}
+
+fn compute_expires_at(
+    expired_at: Option<&str>,
+    inactivity_ttl: Option<&str>,
+    last_seen: &str,
+    org_settings_raw: &str,
+) -> Option<String> {
+    if let Some(ts_str) = expired_at.map(str::trim).filter(|s| !s.is_empty()) {
+        return ts_str
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .map(|ts| ts.to_string())
+            .or_else(|| Some(ts_str.to_string()));
+    }
+
+    let device_ttl = inactivity_ttl.and_then(parse_ttl_secs);
+    let org_ttl = if device_ttl.is_some() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(org_settings_raw)
+            .ok()
+            .and_then(|v| {
+                let ac = v.get("machines")?.get("autoCleanup")?;
+                if ac.get("enabled")?.as_bool() != Some(true) {
+                    return None;
+                }
+                ac.get("inactivityAfter")?.as_str().and_then(parse_ttl_secs)
+            })
+    };
+
+    let ttl_secs = device_ttl.or(org_ttl)?;
+    let last_seen_ts = last_seen.trim().parse::<jiff::Timestamp>().ok()?;
+    last_seen_ts
+        .checked_add(jiff::SignedDuration::from_secs(ttl_secs))
+        .ok()
+        .map(|ts| ts.to_string())
+}
+
+fn extract_hostname(metadata_raw: &str, endpoint_id: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(metadata_raw)
+        .ok()
+        .and_then(|v| v.get("hostname")?.as_str().map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| endpoint_id.chars().take(8).collect())
+}
+
+fn extract_ssh_host_key(metadata_raw: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(metadata_raw)
+        .ok()
+        .and_then(|v| v.get("sshHostKey")?.as_str().map(str::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_relay_auth_token(identity_raw: &str) -> Option<String> {
+    let val = serde_json::from_str::<serde_json::Value>(identity_raw).ok()?;
+    val.get("authToken")
+        .or_else(|| val.get("auth_token"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
 
 pub async fn build_endpoint_snapshot(
-    pool: &PgPool,
+    pool: &SqlitePool,
     policy_key: &ed25519_dalek::SigningKey,
     endpoint_id: &str,
 ) -> anyhow::Result<EndpointSnapshot> {
     let endpoint_row: Option<EndpointRow> = sqlx::query_as(
         "SELECT e.organization_id, e.ipv6_enabled, o.snapshot_version, e.labels, \
-           (extract(epoch FROM CASE \
-             WHEN e.expired_at IS NOT NULL THEN e.expired_at \
-             WHEN COALESCE( \
-               e.inactivity_ttl, \
-               CASE \
-                 WHEN COALESCE((o.settings->'machines'->'autoCleanup'->>'enabled')::boolean, false) \
-                 THEN (o.settings->'machines'->'autoCleanup'->>'inactivityAfter')::interval \
-                 ELSE NULL \
-               END \
-             ) IS NOT NULL \
-             THEN e.last_seen + COALESCE( \
-               e.inactivity_ttl, \
-               CASE \
-                 WHEN COALESCE((o.settings->'machines'->'autoCleanup'->>'enabled')::boolean, false) \
-                 THEN (o.settings->'machines'->'autoCleanup'->>'inactivityAfter')::interval \
-                 ELSE NULL \
-               END \
-             ) \
-             ELSE NULL \
-           END) * 1000000)::bigint \
+                e.expired_at, CAST(e.inactivity_ttl AS TEXT), e.last_seen, o.settings \
          FROM devices e \
          JOIN organization o ON o.id = e.organization_id \
          WHERE e.endpoint_id = $1",
@@ -49,9 +113,25 @@ pub async fn build_endpoint_snapshot(
     .fetch_optional(pool)
     .await?;
 
-    let (organization_id, ipv6_enabled, org_version, labels_value, expires_at_micros) =
-        endpoint_row.ok_or_else(|| anyhow::anyhow!("endpoint not found"))?;
+    let (
+        organization_id,
+        ipv6_enabled,
+        org_version,
+        labels_raw,
+        expired_at_raw,
+        inactivity_ttl_raw,
+        last_seen_raw,
+        org_settings_raw,
+    ) = endpoint_row.ok_or_else(|| anyhow::anyhow!("endpoint not found"))?;
+    let labels_value: serde_json::Value =
+        serde_json::from_str(&labels_raw).unwrap_or_else(|_| serde_json::json!({}));
     let labels = crate::server::control::device_labels::normalize_labels(&labels_value);
+    let expires_at = compute_expires_at(
+        expired_at_raw.as_deref(),
+        inactivity_ttl_raw.as_deref(),
+        &last_seen_raw,
+        &org_settings_raw,
+    );
     let tenant_ipv6 = if ipv6_enabled {
         Some(crate::server::common::ipv6::derive_tenant_ipv6(
             endpoint_id,
@@ -60,9 +140,8 @@ pub async fn build_endpoint_snapshot(
         None
     };
 
-    let membership_rows: Vec<(Uuid, String, PgIp, i32, i64, String)> = sqlx::query_as(
-        "SELECT nm.network_id, n.name, nm.assigned_ip::inet, n.mtu, n.version, \
-            COALESCE(NULLIF(e.metadata->>'hostname', ''), left(e.endpoint_id, 8)) AS hostname \
+    let membership_rows: Vec<(String, String, String, i32, i64, String)> = sqlx::query_as(
+        "SELECT nm.network_id, n.name, nm.assigned_ip, n.mtu, n.version, e.metadata \
          FROM network_memberships nm \
          JOIN networks n ON n.id = nm.network_id \
          JOIN devices e ON e.endpoint_id = nm.endpoint_id \
@@ -72,7 +151,7 @@ pub async fn build_endpoint_snapshot(
     .fetch_all(pool)
     .await?;
 
-    let network_revision_rows: Vec<(Uuid, i64)> = sqlx::query_as(
+    let network_revision_rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT nm.network_id, n.version FROM network_memberships nm \
          JOIN networks n ON n.id = nm.network_id WHERE nm.endpoint_id = $1",
     )
@@ -81,13 +160,19 @@ pub async fn build_endpoint_snapshot(
     .await?;
     let network_revisions = network_revision_rows
         .into_iter()
-        .map(|(network_id, version)| (network_id, version as u64))
+        .filter_map(|(network_id, version)| {
+            Uuid::parse_str(&network_id)
+                .ok()
+                .map(|id| (id, version as u64))
+        })
         .collect();
     let mut memberships = Vec::with_capacity(membership_rows.len());
-    for (network_id, network_name, assigned_ip, mtu, network_version, self_hostname) in
+    for (network_id_str, network_name, assigned_ip, mtu, network_version, metadata_raw) in
         membership_rows
     {
-        let assigned_ipv4 = pg_inet::to_ipv4_addr(assigned_ip)?;
+        let network_id = Uuid::parse_str(&network_id_str)?;
+        let assigned_ipv4 = pg_inet::parse_ipv4_addr(&assigned_ip)?;
+        let self_hostname = extract_hostname(&metadata_raw, endpoint_id);
         let prefix = network_prefix(pool, network_id).await?;
         let ipv4_peers = load_ipv4_peers(pool, network_id, endpoint_id, &network_name).await?;
         let subnet_routes = load_subnet_routes(pool, network_id).await?;
@@ -184,16 +269,13 @@ pub async fn build_endpoint_snapshot(
         connectivity_relay_fallback,
         org_ca_pem,
         labels,
-        expires_at: expires_at_micros
-            .map(jiff::Timestamp::from_microsecond)
-            .transpose()?
-            .map(|timestamp| timestamp.to_string()),
+        expires_at,
         version: org_version as u64,
     })
 }
 
 async fn load_org_relay_policy(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
 ) -> anyhow::Result<RelayPolicy> {
     let row: Option<(String,)> =
@@ -208,11 +290,9 @@ async fn load_org_relay_policy(
     })
 }
 
-async fn load_deployment_relays(pool: &PgPool) -> anyhow::Result<Vec<RelayRow>> {
+async fn load_deployment_relays(pool: &SqlitePool) -> anyhow::Result<Vec<RelayRow>> {
     let rows: Vec<RelayDbRow> = sqlx::query_as(
-        "SELECT url, region, \
-            NULLIF(COALESCE(identity->>'authToken', identity->>'auth_token'), ''), \
-            organization_id, status \
+        "SELECT url, region, identity, organization_id, status \
          FROM relays \
          WHERE organization_id IS NULL AND status = 'healthy'",
     )
@@ -221,10 +301,10 @@ async fn load_deployment_relays(pool: &PgPool) -> anyhow::Result<Vec<RelayRow>> 
     Ok(rows
         .into_iter()
         .map(
-            |(url, region, auth_token, organization_id, status)| RelayRow {
+            |(url, region, identity, organization_id, status)| RelayRow {
                 url,
                 region: Some(region).filter(|r| !r.is_empty()),
-                auth_token,
+                auth_token: extract_relay_auth_token(&identity),
                 organization_id,
                 status,
             },
@@ -232,11 +312,12 @@ async fn load_deployment_relays(pool: &PgPool) -> anyhow::Result<Vec<RelayRow>> 
         .collect())
 }
 
-async fn load_org_relays(pool: &PgPool, organization_id: &str) -> anyhow::Result<Vec<RelayRow>> {
+async fn load_org_relays(
+    pool: &SqlitePool,
+    organization_id: &str,
+) -> anyhow::Result<Vec<RelayRow>> {
     let rows: Vec<RelayDbRow> = sqlx::query_as(
-        "SELECT url, region, \
-            NULLIF(COALESCE(identity->>'authToken', identity->>'auth_token'), ''), \
-            organization_id, status \
+        "SELECT url, region, identity, organization_id, status \
          FROM relays \
          WHERE organization_id = $1 AND status = 'healthy'",
     )
@@ -246,10 +327,10 @@ async fn load_org_relays(pool: &PgPool, organization_id: &str) -> anyhow::Result
     Ok(rows
         .into_iter()
         .map(
-            |(url, region, auth_token, organization_id, status)| RelayRow {
+            |(url, region, identity, organization_id, status)| RelayRow {
                 url,
                 region: Some(region).filter(|r| !r.is_empty()),
-                auth_token,
+                auth_token: extract_relay_auth_token(&identity),
                 organization_id,
                 status,
             },
@@ -258,39 +339,45 @@ async fn load_org_relays(pool: &PgPool, organization_id: &str) -> anyhow::Result
 }
 
 async fn load_org_agent_policy(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
 ) -> anyhow::Result<crate::server::common::RemoteAgentPolicy> {
-    let row: Option<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT COALESCE(settings->'agentPolicy', '{}'::jsonb) FROM organization WHERE id = $1",
-    )
-    .bind(organization_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((value,)) = row else {
+    let row: Option<(String,)> = sqlx::query_as("SELECT settings FROM organization WHERE id = $1")
+        .bind(organization_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some((raw,)) = row else {
         return Ok(crate::server::common::RemoteAgentPolicy::default());
     };
-    Ok(serde_json::from_value(value).unwrap_or_default())
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("agentPolicy").cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(parsed)
 }
 
 async fn load_network_agent_policy(
-    pool: &PgPool,
+    pool: &SqlitePool,
     network_id: Uuid,
 ) -> anyhow::Result<crate::server::common::RemoteAgentPolicy> {
-    let row: Option<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT COALESCE(settings->'agentPolicy', '{}'::jsonb) FROM networks WHERE id = $1",
-    )
-    .bind(network_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((value,)) = row else {
+    let row: Option<(String,)> = sqlx::query_as("SELECT settings FROM networks WHERE id = $1")
+        .bind(network_id.to_string())
+        .fetch_optional(pool)
+        .await?;
+    let Some((raw,)) = row else {
         return Ok(crate::server::common::RemoteAgentPolicy::default());
     };
-    Ok(serde_json::from_value(value).unwrap_or_default())
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("agentPolicy").cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(parsed)
 }
 
 async fn load_merged_agent_policy(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     network_id: Uuid,
 ) -> anyhow::Result<crate::server::common::RemoteAgentPolicy> {
@@ -299,7 +386,10 @@ async fn load_merged_agent_policy(
     Ok(crate::server::common::inherit_remote_policy(&org, &network))
 }
 
-async fn load_org_ca_pem(pool: &PgPool, organization_id: &str) -> anyhow::Result<Option<String>> {
+async fn load_org_ca_pem(
+    pool: &SqlitePool,
+    organization_id: &str,
+) -> anyhow::Result<Option<String>> {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT certificate_pem FROM organization_cas \
          WHERE organization_id = $1 AND status = 'active'",
@@ -310,13 +400,16 @@ async fn load_org_ca_pem(pool: &PgPool, organization_id: &str) -> anyhow::Result
     Ok(row.map(|(pem,)| pem))
 }
 
-async fn load_active_serves(pool: &PgPool, network_id: Uuid) -> anyhow::Result<Vec<ActiveServe>> {
-    let rows: Vec<(Uuid, String, i32, String, String)> = sqlx::query_as(
+async fn load_active_serves(
+    pool: &SqlitePool,
+    network_id: Uuid,
+) -> anyhow::Result<Vec<ActiveServe>> {
+    let rows: Vec<(String, String, i32, String, String)> = sqlx::query_as(
         "SELECT id, endpoint_id, local_port, protocol, internal_hostname \
          FROM serves \
          WHERE network_id = $1 AND status = 'active'",
     )
-    .bind(network_id)
+    .bind(network_id.to_string())
     .fetch_all(pool)
     .await?;
 
@@ -324,7 +417,7 @@ async fn load_active_serves(pool: &PgPool, network_id: Uuid) -> anyhow::Result<V
         .into_iter()
         .map(
             |(id, endpoint_id, port, protocol, internal_hostname)| ActiveServe {
-                id: id.to_string(),
+                id,
                 endpoint_id,
                 hostname: internal_hostname
                     .split('.')
@@ -341,12 +434,12 @@ async fn load_active_serves(pool: &PgPool, network_id: Uuid) -> anyhow::Result<V
 
 #[allow(clippy::type_complexity)]
 async fn load_tunnel_config(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: &str,
     network_id: Uuid,
 ) -> anyhow::Result<Vec<TunnelConfig>> {
     let rows: Vec<(
-        Uuid,
+        String,
         i32,
         String,
         String,
@@ -363,7 +456,7 @@ async fn load_tunnel_config(
            AND t.status IN ('connecting', 'active')",
     )
     .bind(endpoint_id)
-    .bind(network_id)
+    .bind(network_id.to_string())
     .fetch_all(pool)
     .await?;
 
@@ -380,7 +473,7 @@ async fn load_tunnel_config(
                 _edge_domain,
                 status,
             )| TunnelConfig {
-                id: id.to_string(),
+                id,
                 local_port: local_port as u16,
                 protocol,
                 subdomain,
@@ -397,38 +490,39 @@ async fn load_tunnel_config(
         .collect())
 }
 
-async fn network_prefix(pool: &PgPool, network_id: Uuid) -> anyhow::Result<u8> {
-    let (cidr,): (PgIp,) = sqlx::query_as("SELECT cidr FROM networks WHERE id = $1")
-        .bind(network_id)
+async fn network_prefix(pool: &SqlitePool, network_id: Uuid) -> anyhow::Result<u8> {
+    let (cidr,): (String,) = sqlx::query_as("SELECT cidr FROM networks WHERE id = $1")
+        .bind(network_id.to_string())
         .fetch_one(pool)
         .await?;
-    match pg_inet::to_ipnet(cidr)? {
+    match pg_inet::parse_ipnet(&cidr)? {
         ipnet::IpNet::V4(n) => Ok(n.prefix_len()),
         _ => Ok(24),
     }
 }
 
-async fn load_exit_nodes(pool: &PgPool, network_id: Uuid) -> anyhow::Result<Vec<ExitNodeInfo>> {
-    let rows: Vec<(String, PgIp, Vec<PgIp>)> = sqlx::query_as(
-        "SELECT e.endpoint_id, nm.assigned_ip::inet, e.allowed_cidrs \
+async fn load_exit_nodes(pool: &SqlitePool, network_id: Uuid) -> anyhow::Result<Vec<ExitNodeInfo>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT e.endpoint_id, nm.assigned_ip, e.allowed_cidrs \
          FROM exit_node_config e \
          JOIN network_memberships nm \
            ON nm.endpoint_id = e.endpoint_id AND nm.network_id = e.network_id \
-         WHERE e.network_id = $1 AND e.enabled = true AND nm.status = 'active'",
+         WHERE e.network_id = $1 AND e.enabled = 1 AND nm.status = 'active'",
     )
-    .bind(network_id)
+    .bind(network_id.to_string())
     .fetch_all(pool)
     .await?;
 
     let mut nodes = Vec::with_capacity(rows.len());
-    for (endpoint_id, assigned_ip, allowed) in rows {
-        let via_ip = match pg_inet::to_ipv4_addr(assigned_ip) {
+    for (endpoint_id, assigned_ip, allowed_raw) in rows {
+        let via_ip = match pg_inet::parse_ipv4_addr(&assigned_ip) {
             Ok(ip) => ip,
             Err(_) => continue,
         };
+        let allowed: Vec<String> = serde_json::from_str(&allowed_raw).unwrap_or_default();
         let mut allowed_cidrs = Vec::new();
         for c in allowed {
-            if let Ok(ipnet::IpNet::V4(n)) = pg_inet::to_ipnet(c) {
+            if let Ok(ipnet::IpNet::V4(n)) = pg_inet::parse_ipnet(&c) {
                 allowed_cidrs.push(n);
             }
         }
@@ -445,21 +539,21 @@ async fn load_exit_nodes(pool: &PgPool, network_id: Uuid) -> anyhow::Result<Vec<
 }
 
 async fn load_device_profile(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: &str,
     network_id: Uuid,
 ) -> anyhow::Result<DeviceProfile> {
-    let row: Option<(Option<String>, String, Vec<PgIp>)> = sqlx::query_as(
+    let row: Option<(Option<String>, String, String)> = sqlx::query_as(
         "SELECT exit_node_endpoint_id, split_tunnel_mode, split_tunnel_cidrs \
          FROM device_profiles \
          WHERE endpoint_id = $1 AND network_id = $2",
     )
     .bind(endpoint_id)
-    .bind(network_id)
+    .bind(network_id.to_string())
     .fetch_optional(pool)
     .await?;
 
-    let Some((exit_node, mode, cidrs)) = row else {
+    let Some((exit_node, mode, cidrs_raw)) = row else {
         return Ok(DeviceProfile::default());
     };
 
@@ -467,9 +561,10 @@ async fn load_device_profile(
         "include" => SplitTunnelMode::Include,
         _ => SplitTunnelMode::Exclude,
     };
+    let cidrs: Vec<String> = serde_json::from_str(&cidrs_raw).unwrap_or_default();
     let mut split_tunnel_cidrs = Vec::new();
     for c in cidrs {
-        if let Ok(ipnet::IpNet::V4(n)) = pg_inet::to_ipnet(c) {
+        if let Ok(ipnet::IpNet::V4(n)) = pg_inet::parse_ipnet(&c) {
             split_tunnel_cidrs.push(n);
         }
     }
@@ -483,33 +578,33 @@ async fn load_device_profile(
 }
 
 async fn load_hostname_routes(
-    pool: &PgPool,
+    pool: &SqlitePool,
     network_id: Uuid,
 ) -> anyhow::Result<Vec<HostnameRoute>> {
-    let rows: Vec<(String, String, bool, Option<PgIp>, PgIp)> = sqlx::query_as(
+    let rows: Vec<(String, String, bool, Option<String>, String)> = sqlx::query_as(
         "SELECT COALESCE(ng.active_endpoint_id, hr.endpoint_id) AS via_endpoint_id, \
-                hr.hostname, hr.is_wildcard, hr.target_ip, nm.assigned_ip::inet \
+                hr.hostname, hr.is_wildcard, hr.target_ip, nm.assigned_ip \
          FROM hostname_routes hr \
          LEFT JOIN node_group_members ngm ON ngm.endpoint_id = hr.endpoint_id \
          LEFT JOIN node_groups ng \
-           ON ng.id = ngm.group_id AND ng.ha_enabled AND ng.network_id = hr.network_id \
+           ON ng.id = ngm.group_id AND ng.ha_enabled = 1 AND ng.network_id = hr.network_id \
          JOIN network_memberships nm \
            ON nm.endpoint_id = COALESCE(ng.active_endpoint_id, hr.endpoint_id) \
           AND nm.network_id = hr.network_id \
-         WHERE hr.network_id = $1 AND hr.enabled = true AND nm.status = 'active'",
+         WHERE hr.network_id = $1 AND hr.enabled = 1 AND nm.status = 'active'",
     )
-    .bind(network_id)
+    .bind(network_id.to_string())
     .fetch_all(pool)
     .await?;
 
     let mut routes = Vec::with_capacity(rows.len());
     for (via_endpoint_id, hostname, is_wildcard, target_ip, assigned_ip) in rows {
-        let via_ip = match pg_inet::to_ipv4_addr(assigned_ip) {
+        let via_ip = match pg_inet::parse_ipv4_addr(&assigned_ip) {
             Ok(ip) => ip,
             Err(_) => continue,
         };
         let target_ip = match target_ip {
-            Some(ip) => match pg_inet::to_ipv4_addr(ip) {
+            Some(ip) => match pg_inet::parse_ipv4_addr(&ip) {
                 Ok(v) => Some(v),
                 Err(_) => continue,
             },
@@ -526,30 +621,33 @@ async fn load_hostname_routes(
     Ok(routes)
 }
 
-async fn load_subnet_routes(pool: &PgPool, network_id: Uuid) -> anyhow::Result<Vec<SubnetRoute>> {
+async fn load_subnet_routes(
+    pool: &SqlitePool,
+    network_id: Uuid,
+) -> anyhow::Result<Vec<SubnetRoute>> {
     // When the advertising machine is in an HA group, peers see the active member as via.
-    let rows: Vec<(String, PgIp, PgIp)> = sqlx::query_as(
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT COALESCE(ng.active_endpoint_id, sr.endpoint_id) AS via_endpoint_id, \
-                sr.cidr, nm.assigned_ip::inet \
+                sr.cidr, nm.assigned_ip \
          FROM subnet_routes sr \
          LEFT JOIN node_group_members ngm ON ngm.endpoint_id = sr.endpoint_id \
          LEFT JOIN node_groups ng \
-           ON ng.id = ngm.group_id AND ng.ha_enabled AND ng.network_id = sr.network_id \
+           ON ng.id = ngm.group_id AND ng.ha_enabled = 1 AND ng.network_id = sr.network_id \
          JOIN network_memberships nm \
            ON nm.endpoint_id = COALESCE(ng.active_endpoint_id, sr.endpoint_id) \
           AND nm.network_id = sr.network_id \
-         WHERE sr.network_id = $1 AND sr.enabled = true AND nm.status = 'active'",
+         WHERE sr.network_id = $1 AND sr.enabled = 1 AND nm.status = 'active'",
     )
-    .bind(network_id)
+    .bind(network_id.to_string())
     .fetch_all(pool)
     .await?;
 
     let mut routes = Vec::with_capacity(rows.len());
     for (via_endpoint_id, cidr, assigned_ip) in rows {
-        let ipnet::IpNet::V4(cidr) = pg_inet::to_ipnet(cidr)? else {
+        let ipnet::IpNet::V4(cidr) = pg_inet::parse_ipnet(&cidr)? else {
             continue;
         };
-        let via_ip = match pg_inet::to_ipv4_addr(assigned_ip) {
+        let via_ip = match pg_inet::parse_ipv4_addr(&assigned_ip) {
             Ok(ip) => ip,
             Err(_) => continue,
         };
@@ -563,7 +661,7 @@ async fn load_subnet_routes(pool: &PgPool, network_id: Uuid) -> anyhow::Result<V
 }
 
 async fn load_ipv4_peers(
-    pool: &PgPool,
+    pool: &SqlitePool,
     network_id: Uuid,
     self_endpoint_id: &str,
     _network_name: &str,
@@ -571,27 +669,26 @@ async fn load_ipv4_peers(
     // Mesh routing must include every active member. Dashboard presence
     // (`agent_connected`) is separate - gating peers on WS heartbeat made one
     // offline agent wipe the other side's routes (0 total peers).
-    let peer_rows: Vec<(String, String, PgIp, Option<String>)> = sqlx::query_as(
-        "SELECT e.endpoint_id, \
-            COALESCE(NULLIF(e.metadata->>'hostname', ''), left(e.endpoint_id, 8)) AS hostname, \
-            nm.assigned_ip::inet, \
-            NULLIF(e.metadata->>'sshHostKey', '') AS ssh_host_key \
+    let peer_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT e.endpoint_id, e.metadata, nm.assigned_ip \
          FROM network_memberships nm \
          JOIN devices e ON e.endpoint_id = nm.endpoint_id \
          WHERE nm.network_id = $1 AND nm.status = 'active' AND nm.endpoint_id <> $2 \
            AND e.expired_at IS NULL",
     )
-    .bind(network_id)
+    .bind(network_id.to_string())
     .bind(self_endpoint_id)
     .fetch_all(pool)
     .await?;
 
     let mut peers = Vec::with_capacity(peer_rows.len());
-    for (eid, host, assigned_ip, ssh_host_key) in peer_rows {
-        let ip = match pg_inet::to_ipv4_addr(assigned_ip) {
+    for (eid, metadata_raw, assigned_ip) in peer_rows {
+        let ip = match pg_inet::parse_ipv4_addr(&assigned_ip) {
             Ok(ip) => ip,
             Err(_) => continue,
         };
+        let host = extract_hostname(&metadata_raw, &eid);
+        let ssh_host_key = extract_ssh_host_key(&metadata_raw);
         let tag_rows: Vec<(String,)> =
             sqlx::query_as("SELECT tag FROM device_tags WHERE endpoint_id = $1")
                 .bind(&eid)
@@ -609,15 +706,14 @@ async fn load_ipv4_peers(
 }
 
 async fn load_ipv6_peers(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     self_endpoint_id: &str,
 ) -> anyhow::Result<Vec<Ipv6PeerEntry>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT endpoint_id, \
-            COALESCE(NULLIF(metadata->>'hostname', ''), left(endpoint_id, 8)) AS hostname \
+        "SELECT endpoint_id, metadata \
          FROM devices \
-         WHERE organization_id = $1 AND ipv6_enabled AND endpoint_id <> $2",
+         WHERE organization_id = $1 AND ipv6_enabled = 1 AND endpoint_id <> $2",
     )
     .bind(organization_id)
     .bind(self_endpoint_id)
@@ -625,8 +721,9 @@ async fn load_ipv6_peers(
     .await?;
 
     let mut peers = Vec::with_capacity(rows.len());
-    for (eid, host) in rows {
+    for (eid, metadata_raw) in rows {
         let ip = crate::server::common::ipv6::derive_tenant_ipv6(&eid)?;
+        let host = extract_hostname(&metadata_raw, &eid);
         let tag_rows: Vec<(String,)> =
             sqlx::query_as("SELECT tag FROM device_tags WHERE endpoint_id = $1")
                 .bind(&eid)
@@ -642,7 +739,7 @@ async fn load_ipv6_peers(
     Ok(peers)
 }
 
-async fn load_device_tags(pool: &PgPool, endpoint_id: &str) -> anyhow::Result<Vec<String>> {
+async fn load_device_tags(pool: &SqlitePool, endpoint_id: &str) -> anyhow::Result<Vec<String>> {
     let tag_rows: Vec<(String,)> =
         sqlx::query_as("SELECT tag FROM device_tags WHERE endpoint_id = $1")
             .bind(endpoint_id)

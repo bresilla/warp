@@ -1,12 +1,12 @@
-//! Race-free IP allocation using Postgres transactions.
+//! Race-free IP allocation using SQLite transactions.
 
 use std::net::Ipv4Addr;
 
 use ipnet::Ipv4Net;
-use sqlx::{Postgres, Transaction};
+use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
-use crate::server::control::pg_inet::{self, PgIp};
+use crate::server::control::pg_inet;
 
 pub struct Allocated {
     pub ip: Ipv4Addr,
@@ -29,30 +29,31 @@ fn is_usable_host(net: &Ipv4Net, ip: Ipv4Addr) -> bool {
 /// Otherwise scans the network CIDR for the first unused host; the unique
 /// `(network_id, assigned_ip)` constraint breaks ties if two enrolments race.
 pub async fn allocate<'c>(
-    tx: &mut Transaction<'c, Postgres>,
+    tx: &mut Transaction<'c, Sqlite>,
     network_id: Uuid,
     endpoint_id: &str,
 ) -> anyhow::Result<Allocated> {
-    let (cidr,): (PgIp,) = sqlx::query_as("SELECT cidr FROM networks WHERE id = $1 FOR UPDATE")
-        .bind(network_id)
+    let network_id_str = network_id.to_string();
+    let (cidr,): (String,) = sqlx::query_as("SELECT cidr FROM networks WHERE id = $1")
+        .bind(&network_id_str)
         .fetch_one(&mut **tx)
         .await?;
 
-    let net = match pg_inet::to_ipnet(cidr)? {
+    let net = match pg_inet::parse_ipnet(&cidr)? {
         ipnet::IpNet::V4(n) => n,
         _ => anyhow::bail!("IPv6 networks not supported yet"),
     };
 
-    if let Some((ip,)) = sqlx::query_as::<_, (PgIp,)>(
+    if let Some((ip,)) = sqlx::query_as::<_, (String,)>(
         "SELECT assigned_ip FROM network_memberships \
          WHERE network_id = $1 AND endpoint_id = $2",
     )
-    .bind(network_id)
+    .bind(&network_id_str)
     .bind(endpoint_id)
     .fetch_optional(&mut **tx)
     .await?
     {
-        let addr = pg_inet::to_ipv4_addr(ip)?;
+        let addr = pg_inet::parse_ipv4_addr(&ip)?;
         if is_usable_host(&net, addr) {
             return Ok(Allocated { ip: addr });
         }
@@ -64,14 +65,14 @@ pub async fn allocate<'c>(
         );
     }
 
-    let taken: Vec<(PgIp,)> =
+    let taken: Vec<(String,)> =
         sqlx::query_as("SELECT assigned_ip FROM network_memberships WHERE network_id = $1")
-            .bind(network_id)
+            .bind(&network_id_str)
             .fetch_all(&mut **tx)
             .await?;
     let taken: std::collections::HashSet<Ipv4Addr> = taken
         .into_iter()
-        .filter_map(|(n,)| pg_inet::to_ipv4_addr(n).ok())
+        .filter_map(|(n,)| pg_inet::parse_ipv4_addr(&n).ok())
         .collect();
 
     let mut chosen = None;

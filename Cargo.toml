@@ -30,7 +30,7 @@ default = [
   "host-dns",
   "posture",
   "policy",
-  "postgres",
+  "sqlite",
 ]
 managed = []
 direct = []
@@ -47,6 +47,7 @@ metrics-serve = []
 host-dns = []
 posture = []
 policy = []
+sqlite = []
 postgres = []
 
 [dependencies]
@@ -133,11 +134,9 @@ serde_json = "1"
 sha2 = "0.11"
 sqlx = { version = "0.9", features = [
   "runtime-tokio",
-  "tls-rustls-ring",
-  "postgres",
+  "sqlite",
   "uuid",
   "json",
-  "ipnetwork",
 ] }
 sysinfo = "0.39.6"
 thiserror = "2"
@@ -155,7 +154,7 @@ tracing-appender = "0.2"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tun-rs = { version = "2", features = ["async_tokio"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 whoami = "2"
 x509-parser = "0.18.1"
 yaml_serde = "0.10.7"

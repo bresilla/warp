@@ -6745,11 +6745,9 @@ dependencies = [
  "hashbrown 0.16.1",
  "hashlink",
  "indexmap",
- "ipnetwork",
  "log",
  "memchr",
  "percent-encoding",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6760,7 +6758,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -6848,7 +6845,6 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
- "ipnetwork",
  "itoa",
  "log",
  "md-5",

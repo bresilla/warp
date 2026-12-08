@@ -35,8 +35,8 @@ in
 
     databaseUrl = lib.mkOption {
       type = types.str;
-      default = "postgresql:///warp?host=/run/postgresql";
-      description = "PostgreSQL connection URL.";
+      default = "sqlite:///var/lib/warp/warp.db?mode=rwc";
+      description = "SQLite database path or URL.";
     };
 
     environmentFile = lib.mkOption {
@@ -72,7 +72,7 @@ in
     autoMigrate = lib.mkOption {
       type = types.bool;
       default = true;
-      description = "Run embedded PostgreSQL migrations before starting warp serve.";
+      description = "Run embedded SQLite migrations before starting warp serve.";
     };
 
     edge = {
@@ -157,8 +157,6 @@ in
 
     systemd.services.warp-migrate = lib.mkIf cfg.autoMigrate {
       description = "Warp database migrations";
-      after = [ "postgresql.service" ];
-      requires = [ "postgresql.service" ];
       wantedBy = [ "multi-user.target" ];
       environment.DATABASE_URL = cfg.databaseUrl;
       serviceConfig = {
@@ -166,17 +164,18 @@ in
         RemainAfterExit = true;
         User = cfg.user;
         Group = cfg.group;
+        StateDirectory = "warp";
+        StateDirectoryMode = "0750";
         ExecStart = "${warpBin} admin db migrate";
       };
     };
 
     systemd.services.warp = {
       description = "Warp control plane";
-      after = [ "network-online.target" "postgresql.service" ]
+      after = [ "network-online.target" ]
         ++ lib.optional cfg.autoMigrate "warp-migrate.service";
       wants = [ "network-online.target" ];
-      requires = [ "postgresql.service" ]
-        ++ lib.optional cfg.autoMigrate "warp-migrate.service";
+      requires = lib.optional cfg.autoMigrate "warp-migrate.service";
       wantedBy = [ "multi-user.target" ];
       environment = {
         DATABASE_URL = cfg.databaseUrl;

@@ -8,9 +8,10 @@ use clap::{Args, Subcommand};
 use ed25519_dalek::SigningKey;
 use rand::RngExt;
 use serde::Serialize;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use crate::server::control::db::{connect_url, now_rfc3339, offset_rfc3339};
 use crate::server::control::token_hash::hash_token;
 use extended::{
     ApiKeyAdminCommand, ApiKeySummary, AuditLogSummary, CaAdminCommand, DomainAdminCommand,
@@ -22,94 +23,15 @@ use extended::{
     TransferAdminCommand, TransferSummary, TunnelRuleSummary, UserAdminCommand, UserSummary,
 };
 
-pub const MIGRATIONS: &[(&str, &str)] = &[
-    (
-        "0000_past_vulture.sql",
-        include_str!("../migrations/0000_past_vulture.sql"),
-    ),
-    (
-        "0001_stormy_bill_hollister.sql",
-        include_str!("../migrations/0001_stormy_bill_hollister.sql"),
-    ),
-    (
-        "0002_tiny_stark_industries.sql",
-        include_str!("../migrations/0002_tiny_stark_industries.sql"),
-    ),
-    (
-        "0003_closed_nebula.sql",
-        include_str!("../migrations/0003_closed_nebula.sql"),
-    ),
-    (
-        "0004_icy_talkback.sql",
-        include_str!("../migrations/0004_icy_talkback.sql"),
-    ),
-    (
-        "0005_clean_serpent_society.sql",
-        include_str!("../migrations/0005_clean_serpent_society.sql"),
-    ),
-    (
-        "0006_milky_jean_grey.sql",
-        include_str!("../migrations/0006_milky_jean_grey.sql"),
-    ),
-    (
-        "0007_remarkable_magma.sql",
-        include_str!("../migrations/0007_remarkable_magma.sql"),
-    ),
-    (
-        "0008_material_the_fury.sql",
-        include_str!("../migrations/0008_material_the_fury.sql"),
-    ),
-    (
-        "0009_mushy_human_torch.sql",
-        include_str!("../migrations/0009_mushy_human_torch.sql"),
-    ),
-    (
-        "0010_remarkable_timeslip.sql",
-        include_str!("../migrations/0010_remarkable_timeslip.sql"),
-    ),
-    (
-        "0011_productive_hellfire_club.sql",
-        include_str!("../migrations/0011_productive_hellfire_club.sql"),
-    ),
-    (
-        "0012_abandoned_wildside.sql",
-        include_str!("../migrations/0012_abandoned_wildside.sql"),
-    ),
-    (
-        "0013_quiet_toro.sql",
-        include_str!("../migrations/0013_quiet_toro.sql"),
-    ),
-    (
-        "0014_parallel_ares.sql",
-        include_str!("../migrations/0014_parallel_ares.sql"),
-    ),
-    (
-        "0016_glossy_greymalkin.sql",
-        include_str!("../migrations/0016_glossy_greymalkin.sql"),
-    ),
-    (
-        "0017_big_tyger_tiger.sql",
-        include_str!("../migrations/0017_big_tyger_tiger.sql"),
-    ),
-    (
-        "0018_adorable_the_hand.sql",
-        include_str!("../migrations/0018_adorable_the_hand.sql"),
-    ),
-    (
-        "0019_oauth_primary_keys.sql",
-        include_str!("../migrations/0019_oauth_primary_keys.sql"),
-    ),
-    (
-        "0020_organization_domains.sql",
-        include_str!("../migrations/0020_organization_domains.sql"),
-    ),
-];
+pub const MIGRATIONS: &[(&str, &str)] =
+    &[("0001_init.sql", include_str!("../migrations/0001_init.sql"))];
 
 const SYSTEM_USER_ID: &str = "warp-system";
+const DEFAULT_DATABASE_URL: &str = "sqlite:///var/lib/warp/warp.db?mode=rwc";
 
 #[derive(Args, Debug)]
 pub struct AdminArgs {
-    /// PostgreSQL connection URL
+    /// SQLite database path or URL
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: Option<String>,
 
@@ -243,7 +165,7 @@ pub enum AdminCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum DbCommand {
-    /// Apply pending embedded PostgreSQL migrations
+    /// Apply pending embedded SQLite migrations
     Migrate,
 }
 
@@ -506,7 +428,7 @@ pub struct OrgSummary {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize)]
 pub struct NetworkSummary {
     pub id: Uuid,
     pub organization_id: String,
@@ -518,7 +440,34 @@ pub struct NetworkSummary {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
+struct NetworkRow {
+    id: String,
+    organization_id: String,
+    name: String,
+    cidr: String,
+    mtu: i32,
+    default_action: String,
+    version: i64,
+    created_at: String,
+}
+
+impl NetworkRow {
+    fn into_summary(self) -> Result<NetworkSummary> {
+        Ok(NetworkSummary {
+            id: parse_uuid(&self.id)?,
+            organization_id: self.organization_id,
+            name: self.name,
+            cidr: self.cidr,
+            mtu: self.mtu,
+            default_action: self.default_action,
+            version: self.version,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct EdgeSummary {
     pub id: Uuid,
     pub organization_id: String,
@@ -534,7 +483,42 @@ pub struct EdgeSummary {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
+struct EdgeRow {
+    id: String,
+    organization_id: String,
+    name: String,
+    kind: String,
+    region: String,
+    domain: String,
+    public_ip: Option<String>,
+    capacity_limit: i32,
+    active_tunnels: i32,
+    status: String,
+    last_heartbeat_at: Option<String>,
+    created_at: String,
+}
+
+impl EdgeRow {
+    fn into_summary(self) -> Result<EdgeSummary> {
+        Ok(EdgeSummary {
+            id: parse_uuid(&self.id)?,
+            organization_id: self.organization_id,
+            name: self.name,
+            kind: self.kind,
+            region: self.region,
+            domain: self.domain,
+            public_ip: self.public_ip,
+            capacity_limit: self.capacity_limit,
+            active_tunnels: self.active_tunnels,
+            status: self.status,
+            last_heartbeat_at: self.last_heartbeat_at,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct RelaySummary {
     pub id: Uuid,
     pub organization_id: Option<String>,
@@ -548,7 +532,38 @@ pub struct RelaySummary {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
+struct RelayRow {
+    id: String,
+    organization_id: Option<String>,
+    name: String,
+    url: String,
+    region: String,
+    status: String,
+    qad_enabled: bool,
+    access_mode: String,
+    last_heartbeat_at: Option<String>,
+    created_at: String,
+}
+
+impl RelayRow {
+    fn into_summary(self) -> Result<RelaySummary> {
+        Ok(RelaySummary {
+            id: parse_uuid(&self.id)?,
+            organization_id: self.organization_id,
+            name: self.name,
+            url: self.url,
+            region: self.region,
+            status: self.status,
+            qad_enabled: self.qad_enabled,
+            access_mode: self.access_mode,
+            last_heartbeat_at: self.last_heartbeat_at,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct DeviceSummary {
     pub endpoint_id: String,
     pub organization_id: String,
@@ -561,21 +576,54 @@ pub struct DeviceSummary {
     pub network_id: Option<Uuid>,
     pub assigned_ip: Option<String>,
     pub membership_status: Option<String>,
-    #[sqlx(skip)]
     pub tags: Vec<String>,
-    #[sqlx(skip)]
     pub labels: HashMap<String, String>,
-    #[sqlx(skip)]
     pub os: Option<String>,
-    #[sqlx(skip)]
     pub exit_node: bool,
-    #[sqlx(skip)]
     pub inactivity_ttl: Option<String>,
-    #[sqlx(skip)]
     pub send_consent: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
+struct DeviceRow {
+    endpoint_id: String,
+    organization_id: String,
+    name: String,
+    device_type: String,
+    tenant_ipv6: String,
+    public_ip: Option<String>,
+    agent_connected: bool,
+    last_seen: String,
+    network_id: Option<String>,
+    assigned_ip: Option<String>,
+    membership_status: Option<String>,
+}
+
+impl DeviceRow {
+    fn into_summary(self) -> Result<DeviceSummary> {
+        Ok(DeviceSummary {
+            endpoint_id: self.endpoint_id,
+            organization_id: self.organization_id,
+            name: self.name,
+            device_type: self.device_type,
+            tenant_ipv6: self.tenant_ipv6,
+            public_ip: self.public_ip,
+            agent_connected: self.agent_connected,
+            last_seen: self.last_seen,
+            network_id: parse_opt_uuid(self.network_id)?,
+            assigned_ip: self.assigned_ip,
+            membership_status: self.membership_status,
+            tags: Vec::new(),
+            labels: HashMap::new(),
+            os: None,
+            exit_node: false,
+            inactivity_ttl: None,
+            send_consent: String::new(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct TunnelSummary {
     pub id: Uuid,
     pub organization_id: String,
@@ -593,7 +641,46 @@ pub struct TunnelSummary {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
+pub(self) struct TunnelRow {
+    id: String,
+    organization_id: String,
+    network_id: String,
+    endpoint_id: String,
+    edge_id: Option<String>,
+    local_port: i32,
+    protocol: String,
+    subdomain: String,
+    public_hostname: String,
+    status: String,
+    basic_auth_user: Option<String>,
+    error_message: Option<String>,
+    expires_at: Option<String>,
+    created_at: String,
+}
+
+impl TunnelRow {
+    pub(self) fn into_summary(self) -> Result<TunnelSummary> {
+        Ok(TunnelSummary {
+            id: parse_uuid(&self.id)?,
+            organization_id: self.organization_id,
+            network_id: parse_uuid(&self.network_id)?,
+            endpoint_id: self.endpoint_id,
+            edge_id: parse_opt_uuid(self.edge_id)?,
+            local_port: self.local_port,
+            protocol: self.protocol,
+            subdomain: self.subdomain,
+            public_hostname: self.public_hostname,
+            status: self.status,
+            basic_auth_user: self.basic_auth_user,
+            error_message: self.error_message,
+            expires_at: self.expires_at,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct EnrollmentTokenSummary {
     pub token_hash: String,
     pub organization_id: String,
@@ -602,6 +689,31 @@ pub struct EnrollmentTokenSummary {
     pub expires_at: String,
     pub used_at: Option<String>,
     pub created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct EnrollmentTokenRow {
+    token_hash: String,
+    organization_id: String,
+    network_id: String,
+    tags: String,
+    expires_at: String,
+    used_at: Option<String>,
+    created_at: String,
+}
+
+impl EnrollmentTokenRow {
+    fn into_summary(self) -> Result<EnrollmentTokenSummary> {
+        Ok(EnrollmentTokenSummary {
+            token_hash: self.token_hash,
+            organization_id: self.organization_id,
+            network_id: parse_uuid(&self.network_id)?,
+            tags: serde_json::from_str(&self.tags).unwrap_or_default(),
+            expires_at: self.expires_at,
+            used_at: self.used_at,
+            created_at: self.created_at,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -660,13 +772,10 @@ pub async fn run(args: AdminArgs) -> Result<()> {
 
     let database_url = args
         .database_url
-        .context("DATABASE_URL (or --database-url) is required")?;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .acquire_timeout(std::time::Duration::from_secs(5))
-        .connect(&database_url)
+        .unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string());
+    let pool = connect_url(&database_url)
         .await
-        .context("connect to PostgreSQL")?;
+        .context("connect to SQLite")?;
 
     match args.command {
         AdminCommand::GenKey => unreachable!(),
@@ -830,10 +939,18 @@ fn generate_secret_token(prefix: &str) -> String {
     )
 }
 
-async fn ensure_system_user(pool: &PgPool) -> Result<()> {
+fn parse_uuid(raw: &str) -> Result<Uuid> {
+    Uuid::parse_str(raw).with_context(|| format!("invalid uuid in database: {raw}"))
+}
+
+fn parse_opt_uuid(raw: Option<String>) -> Result<Option<Uuid>> {
+    raw.map(|s| parse_uuid(&s)).transpose()
+}
+
+async fn ensure_system_user(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
         r#"INSERT INTO "user" (id, name, email, email_verified, role)
-           VALUES ($1, 'Warp System', 'system@warp.local', true, 'admin')
+           VALUES ($1, 'Warp System', 'system@warp.local', 1, 'admin')
            ON CONFLICT (id) DO NOTHING"#,
     )
     .bind(SYSTEM_USER_ID)
@@ -843,7 +960,7 @@ async fn ensure_system_user(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-async fn resolve_org_id(pool: &PgPool, org: &str) -> Result<String> {
+async fn resolve_org_id(pool: &SqlitePool, org: &str) -> Result<String> {
     let found: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM organization WHERE (id = $1 OR slug = $1) AND deleted_at IS NULL LIMIT 1",
     )
@@ -855,11 +972,11 @@ async fn resolve_org_id(pool: &PgPool, org: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("organization not found: {org}"))
 }
 
-async fn run_migrations(pool: &PgPool) -> Result<MigrateOutput> {
+async fn run_migrations(pool: &SqlitePool) -> Result<MigrateOutput> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _warp_migrations (
              name TEXT PRIMARY KEY,
-             applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+             applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
          )",
     )
     .execute(pool)
@@ -870,32 +987,8 @@ async fn run_migrations(pool: &PgPool) -> Result<MigrateOutput> {
         sqlx::query_as("SELECT name FROM _warp_migrations ORDER BY name")
             .fetch_all(pool)
             .await?;
-    let mut already: std::collections::HashSet<String> =
+    let already: std::collections::HashSet<String> =
         applied_rows.into_iter().map(|(n,)| n).collect();
-
-    if already.is_empty() {
-        let existing_org: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT to_regclass('public.organization')::text")
-                .fetch_optional(pool)
-                .await?;
-        let has_schema = existing_org.and_then(|(v,)| v).is_some();
-        if has_schema {
-            for (name, _) in MIGRATIONS {
-                sqlx::query(
-                    "INSERT INTO _warp_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING",
-                )
-                .bind(name)
-                .execute(pool)
-                .await?;
-                already.insert((*name).to_string());
-            }
-            return Ok(MigrateOutput {
-                applied: Vec::new(),
-                skipped: MIGRATIONS.iter().map(|(n, _)| (*n).to_string()).collect(),
-                total: MIGRATIONS.len(),
-            });
-        }
-    }
 
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
@@ -924,40 +1017,42 @@ async fn run_migrations(pool: &PgPool) -> Result<MigrateOutput> {
     })
 }
 
-async fn query_stats(pool: &PgPool) -> Result<ControlStats> {
+async fn query_stats(pool: &SqlitePool) -> Result<ControlStats> {
+    let now = now_rfc3339();
     let organizations: (i64,) =
-        sqlx::query_as("SELECT COUNT(*)::bigint FROM organization WHERE deleted_at IS NULL")
+        sqlx::query_as("SELECT COUNT(*) FROM organization WHERE deleted_at IS NULL")
             .fetch_one(pool)
             .await?;
-    let networks: (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM networks")
+    let networks: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM networks")
         .fetch_one(pool)
         .await?;
     let devices: (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE agent_connected)::bigint FROM devices",
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN agent_connected != 0 THEN 1 ELSE 0 END), 0) FROM devices",
     )
     .fetch_one(pool)
     .await?;
     let edges: (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE status = 'healthy')::bigint FROM edges",
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'healthy' THEN 1 ELSE 0 END), 0) FROM edges",
     )
     .fetch_one(pool)
     .await?;
     let relays: (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE status = 'healthy')::bigint FROM relays",
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'healthy' THEN 1 ELSE 0 END), 0) FROM relays",
     )
     .fetch_one(pool)
     .await?;
     let tunnels: (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE status = 'active')::bigint FROM tunnels",
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) FROM tunnels",
     )
     .fetch_one(pool)
     .await?;
     let enrollment_tokens_active: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint FROM enrollment_tokens WHERE used_at IS NULL AND expires_at > now()",
+        "SELECT COUNT(*) FROM enrollment_tokens WHERE used_at IS NULL AND expires_at > $1",
     )
+    .bind(&now)
     .fetch_one(pool)
     .await?;
-    let policies: (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM policies")
+    let policies: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM policies")
         .fetch_one(pool)
         .await?;
 
@@ -977,102 +1072,105 @@ async fn query_stats(pool: &PgPool) -> Result<ControlStats> {
     })
 }
 
-async fn list_orgs(pool: &PgPool) -> Result<Vec<OrgSummary>> {
+async fn list_orgs(pool: &SqlitePool) -> Result<Vec<OrgSummary>> {
     Ok(sqlx::query_as(
-        "SELECT id, name, slug, quick_enroll_enabled, snapshot_version, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+        "SELECT id, name, slug, quick_enroll_enabled, snapshot_version, created_at \
          FROM organization WHERE deleted_at IS NULL ORDER BY created_at ASC",
     )
     .fetch_all(pool)
     .await?)
 }
 
-async fn list_networks(pool: &PgPool, org_id: Option<&str>) -> Result<Vec<NetworkSummary>> {
+async fn list_networks(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<NetworkSummary>> {
     let sql = if org_id.is_some() {
-        "SELECT id, organization_id, name, cidr::text AS cidr, mtu, default_action, version, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+        "SELECT id, organization_id, name, cidr, mtu, default_action, version, created_at \
          FROM networks WHERE organization_id = $1 ORDER BY created_at ASC"
     } else {
-        "SELECT id, organization_id, name, cidr::text AS cidr, mtu, default_action, version, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+        "SELECT id, organization_id, name, cidr, mtu, default_action, version, created_at \
          FROM networks ORDER BY created_at ASC"
     };
-    let mut q = sqlx::query_as::<_, NetworkSummary>(sql);
+    let mut q = sqlx::query_as::<_, NetworkRow>(sql);
     if let Some(id) = org_id {
         q = q.bind(id);
     }
-    Ok(q.fetch_all(pool).await?)
+    q.fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(NetworkRow::into_summary)
+        .collect()
 }
 
-async fn list_edges(pool: &PgPool, org_id: Option<&str>) -> Result<Vec<EdgeSummary>> {
+async fn list_edges(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<EdgeSummary>> {
     let sql = if org_id.is_some() {
-        "SELECT id, organization_id, name, kind, region, domain, public_ip::text AS public_ip, \
-                capacity_limit, active_tunnels, status, \
-                to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+        "SELECT id, organization_id, name, kind, region, domain, public_ip, \
+                capacity_limit, active_tunnels, status, last_heartbeat_at, created_at \
          FROM edges WHERE organization_id = $1 ORDER BY created_at ASC"
     } else {
-        "SELECT id, organization_id, name, kind, region, domain, public_ip::text AS public_ip, \
-                capacity_limit, active_tunnels, status, \
-                to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+        "SELECT id, organization_id, name, kind, region, domain, public_ip, \
+                capacity_limit, active_tunnels, status, last_heartbeat_at, created_at \
          FROM edges ORDER BY created_at ASC"
     };
-    let mut q = sqlx::query_as::<_, EdgeSummary>(sql);
+    let mut q = sqlx::query_as::<_, EdgeRow>(sql);
     if let Some(id) = org_id {
         q = q.bind(id);
     }
-    Ok(q.fetch_all(pool).await?)
+    q.fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(EdgeRow::into_summary)
+        .collect()
 }
 
-async fn list_relays(pool: &PgPool, org_id: Option<&str>) -> Result<Vec<RelaySummary>> {
+async fn list_relays(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<RelaySummary>> {
     let sql = if org_id.is_some() {
         "SELECT id, organization_id, name, url, region, status, qad_enabled, access_mode, \
-                to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                last_heartbeat_at, created_at \
          FROM relays WHERE organization_id = $1 ORDER BY created_at ASC"
     } else {
         "SELECT id, organization_id, name, url, region, status, qad_enabled, access_mode, \
-                to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                last_heartbeat_at, created_at \
          FROM relays ORDER BY created_at ASC"
     };
-    let mut q = sqlx::query_as::<_, RelaySummary>(sql);
+    let mut q = sqlx::query_as::<_, RelayRow>(sql);
     if let Some(id) = org_id {
         q = q.bind(id);
     }
-    Ok(q.fetch_all(pool).await?)
+    q.fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(RelayRow::into_summary)
+        .collect()
 }
 
-async fn list_devices(pool: &PgPool, org_id: Option<&str>) -> Result<Vec<DeviceSummary>> {
+async fn list_devices(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<DeviceSummary>> {
     let sql = if org_id.is_some() {
         "SELECT d.endpoint_id, d.organization_id, d.name, d.type AS device_type, \
-                d.tenant_ipv6::text AS tenant_ipv6, d.public_ip::text AS public_ip, \
-                d.agent_connected, \
-                to_char(d.last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_seen, \
-                nm.network_id, nm.assigned_ip::text AS assigned_ip, nm.status AS membership_status \
+                d.tenant_ipv6, d.public_ip, d.agent_connected, d.last_seen, \
+                nm.network_id, nm.assigned_ip, nm.status AS membership_status \
          FROM devices d \
          LEFT JOIN network_memberships nm ON nm.endpoint_id = d.endpoint_id \
          WHERE d.organization_id = $1 ORDER BY d.last_seen DESC"
     } else {
         "SELECT d.endpoint_id, d.organization_id, d.name, d.type AS device_type, \
-                d.tenant_ipv6::text AS tenant_ipv6, d.public_ip::text AS public_ip, \
-                d.agent_connected, \
-                to_char(d.last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_seen, \
-                nm.network_id, nm.assigned_ip::text AS assigned_ip, nm.status AS membership_status \
+                d.tenant_ipv6, d.public_ip, d.agent_connected, d.last_seen, \
+                nm.network_id, nm.assigned_ip, nm.status AS membership_status \
          FROM devices d \
          LEFT JOIN network_memberships nm ON nm.endpoint_id = d.endpoint_id \
          ORDER BY d.last_seen DESC"
     };
-    let mut q = sqlx::query_as::<_, DeviceSummary>(sql);
+    let mut q = sqlx::query_as::<_, DeviceRow>(sql);
     if let Some(id) = org_id {
         q = q.bind(id);
     }
-    Ok(q.fetch_all(pool).await?)
+    q.fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(DeviceRow::into_summary)
+        .collect()
 }
 
 async fn list_tunnels(
-    pool: &PgPool,
+    pool: &SqlitePool,
     org_id: Option<&str>,
     active_only: bool,
 ) -> Result<Vec<TunnelSummary>> {
@@ -1080,64 +1178,62 @@ async fn list_tunnels(
         (true, true) => {
             "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
                     subdomain, public_hostname, status, basic_auth_user, error_message, \
-                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                    expires_at, created_at \
              FROM tunnels WHERE organization_id = $1 AND status = 'active' ORDER BY created_at DESC"
         }
         (true, false) => {
             "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
                     subdomain, public_hostname, status, basic_auth_user, error_message, \
-                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                    expires_at, created_at \
              FROM tunnels WHERE organization_id = $1 ORDER BY created_at DESC"
         }
         (false, true) => {
             "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
                     subdomain, public_hostname, status, basic_auth_user, error_message, \
-                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                    expires_at, created_at \
              FROM tunnels WHERE status = 'active' ORDER BY created_at DESC"
         }
         (false, false) => {
             "SELECT id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
                     subdomain, public_hostname, status, basic_auth_user, error_message, \
-                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                    expires_at, created_at \
              FROM tunnels ORDER BY created_at DESC"
         }
     };
-    let mut q = sqlx::query_as::<_, TunnelSummary>(sql);
+    let mut q = sqlx::query_as::<_, TunnelRow>(sql);
     if let Some(id) = org_id {
         q = q.bind(id);
     }
-    Ok(q.fetch_all(pool).await?)
+    q.fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(TunnelRow::into_summary)
+        .collect()
 }
 
 async fn list_tokens(
-    pool: &PgPool,
+    pool: &SqlitePool,
     network_id: Option<Uuid>,
 ) -> Result<Vec<EnrollmentTokenSummary>> {
     let sql = if network_id.is_some() {
-        "SELECT token_hash, organization_id, network_id, tags, \
-                to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                to_char(used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS used_at, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+        "SELECT token_hash, organization_id, network_id, tags, expires_at, used_at, created_at \
          FROM enrollment_tokens WHERE network_id = $1 ORDER BY created_at DESC"
     } else {
-        "SELECT token_hash, organization_id, network_id, tags, \
-                to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                to_char(used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS used_at, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+        "SELECT token_hash, organization_id, network_id, tags, expires_at, used_at, created_at \
          FROM enrollment_tokens ORDER BY created_at DESC"
     };
-    let mut q = sqlx::query_as::<_, EnrollmentTokenSummary>(sql);
+    let mut q = sqlx::query_as::<_, EnrollmentTokenRow>(sql);
     if let Some(id) = network_id {
-        q = q.bind(id);
+        q = q.bind(id.to_string());
     }
-    Ok(q.fetch_all(pool).await?)
+    q.fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(EnrollmentTokenRow::into_summary)
+        .collect()
 }
 
-async fn run_org(pool: &PgPool, command: OrgCommand, json: bool) -> Result<()> {
+async fn run_org(pool: &SqlitePool, command: OrgCommand, json: bool) -> Result<()> {
     match command {
         OrgCommand::List => {
             let rows = list_orgs(pool).await?;
@@ -1153,12 +1249,11 @@ async fn run_org(pool: &PgPool, command: OrgCommand, json: bool) -> Result<()> {
             id,
             quick_enroll,
         } => {
-            let org_id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
+            let org_id = id.unwrap_or_else(|| Uuid::now_v7().to_string());
             let row: OrgSummary = sqlx::query_as(
                 "INSERT INTO organization (id, name, slug, quick_enroll_enabled) \
                  VALUES ($1, $2, $3, $4) \
-                 RETURNING id, name, slug, quick_enroll_enabled, snapshot_version, \
-                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+                 RETURNING id, name, slug, quick_enroll_enabled, snapshot_version, created_at",
             )
             .bind(&org_id)
             .bind(&name)
@@ -1183,7 +1278,7 @@ async fn run_org(pool: &PgPool, command: OrgCommand, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_network(pool: &PgPool, command: NetworkCommand, json: bool) -> Result<()> {
+async fn run_network(pool: &SqlitePool, command: NetworkCommand, json: bool) -> Result<()> {
     match command {
         NetworkCommand::List { org } => {
             let org_id = match org {
@@ -1205,12 +1300,13 @@ async fn run_network(pool: &PgPool, command: NetworkCommand, json: bool) -> Resu
             default_action,
         } => {
             let org_id = resolve_org_id(pool, &org).await?;
-            let row: NetworkSummary = sqlx::query_as(
-                "INSERT INTO networks (organization_id, name, cidr, mtu, default_action) \
-                 VALUES ($1, $2, $3::cidr, $4, $5) \
-                 RETURNING id, organization_id, name, cidr::text AS cidr, mtu, default_action, version, \
-                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+            let id = Uuid::now_v7().to_string();
+            let row: NetworkRow = sqlx::query_as(
+                "INSERT INTO networks (id, organization_id, name, cidr, mtu, default_action) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 RETURNING id, organization_id, name, cidr, mtu, default_action, version, created_at",
             )
+            .bind(&id)
             .bind(&org_id)
             .bind(&name)
             .bind(&cidr)
@@ -1218,13 +1314,14 @@ async fn run_network(pool: &PgPool, command: NetworkCommand, json: bool) -> Resu
             .bind(&default_action)
             .fetch_one(pool)
             .await?;
+            let row = row.into_summary()?;
             print_output(json, &row, || {
                 println!("created network {} ({}) {}", row.name, row.id, row.cidr);
             })?;
         }
         NetworkCommand::Delete { id } => {
             sqlx::query("DELETE FROM networks WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1234,7 +1331,7 @@ async fn run_network(pool: &PgPool, command: NetworkCommand, json: bool) -> Resu
     Ok(())
 }
 
-async fn run_edge(pool: &PgPool, command: EdgeAdminCommand, json: bool) -> Result<()> {
+async fn run_edge(pool: &SqlitePool, command: EdgeAdminCommand, json: bool) -> Result<()> {
     match command {
         EdgeAdminCommand::List { org } => {
             let org_id = match org {
@@ -1261,14 +1358,14 @@ async fn run_edge(pool: &PgPool, command: EdgeAdminCommand, json: bool) -> Resul
         } => {
             ensure_system_user(pool).await?;
             let org_id = resolve_org_id(pool, &org).await?;
-            let edge: EdgeSummary = sqlx::query_as(
-                "INSERT INTO edges (organization_id, name, kind, region, domain, capacity_limit) \
-                 VALUES ($1, $2, 'self_hosted', $3, $4, $5) \
-                 RETURNING id, organization_id, name, kind, region, domain, public_ip::text AS public_ip, \
-                           capacity_limit, active_tunnels, status, \
-                           to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
-                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+            let id = Uuid::now_v7().to_string();
+            let edge: EdgeRow = sqlx::query_as(
+                "INSERT INTO edges (id, organization_id, name, kind, region, domain, capacity_limit) \
+                 VALUES ($1, $2, $3, 'self_hosted', $4, $5, $6) \
+                 RETURNING id, organization_id, name, kind, region, domain, public_ip, \
+                           capacity_limit, active_tunnels, status, last_heartbeat_at, created_at",
             )
+            .bind(&id)
             .bind(&org_id)
             .bind(&name)
             .bind(&region)
@@ -1276,6 +1373,7 @@ async fn run_edge(pool: &PgPool, command: EdgeAdminCommand, json: bool) -> Resul
             .bind(capacity_limit)
             .fetch_one(pool)
             .await?;
+            let edge = edge.into_summary()?;
 
             let token = issue_edge_token(pool, &org_id, edge.id, token_ttl_minutes).await?;
             let out = serde_json::json!({
@@ -1299,7 +1397,7 @@ async fn run_edge(pool: &PgPool, command: EdgeAdminCommand, json: bool) -> Resul
             ensure_system_user(pool).await?;
             let (org_id,): (String,) =
                 sqlx::query_as("SELECT organization_id FROM edges WHERE id = $1")
-                    .bind(edge_id)
+                    .bind(edge_id.to_string())
                     .fetch_one(pool)
                     .await
                     .context("edge not found")?;
@@ -1312,7 +1410,7 @@ async fn run_edge(pool: &PgPool, command: EdgeAdminCommand, json: bool) -> Resul
         }
         EdgeAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM edges WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1323,24 +1421,24 @@ async fn run_edge(pool: &PgPool, command: EdgeAdminCommand, json: bool) -> Resul
 }
 
 async fn issue_edge_token(
-    pool: &PgPool,
+    pool: &SqlitePool,
     org_id: &str,
     edge_id: Uuid,
     ttl_minutes: i64,
 ) -> Result<IssuedToken> {
     let raw = generate_secret_token("we");
     let token_hash = hash_token(&raw);
-    let (expires_at,): (String,) = sqlx::query_as(
+    let expires_at = offset_rfc3339(ttl_minutes * 60);
+    sqlx::query(
         "INSERT INTO edge_registration_tokens (token_hash, organization_id, edge_id, created_by, expires_at) \
-         VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5)) \
-         RETURNING to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(&token_hash)
     .bind(org_id)
-    .bind(edge_id)
+    .bind(edge_id.to_string())
     .bind(SYSTEM_USER_ID)
-    .bind(ttl_minutes as i32)
-    .fetch_one(pool)
+    .bind(&expires_at)
+    .execute(pool)
     .await?;
     Ok(IssuedToken {
         id: edge_id,
@@ -1350,7 +1448,7 @@ async fn issue_edge_token(
     })
 }
 
-async fn run_relay(pool: &PgPool, command: RelayAdminCommand, json: bool) -> Result<()> {
+async fn run_relay(pool: &SqlitePool, command: RelayAdminCommand, json: bool) -> Result<()> {
     match command {
         RelayAdminCommand::List { org } => {
             let org_id = match org {
@@ -1376,19 +1474,21 @@ async fn run_relay(pool: &PgPool, command: RelayAdminCommand, json: bool) -> Res
                 Some(ref o) => Some(resolve_org_id(pool, o).await?),
                 None => None,
             };
-            let relay: RelaySummary = sqlx::query_as(
-                "INSERT INTO relays (organization_id, name, url, region) \
-                 VALUES ($1, $2, $3, $4) \
+            let id = Uuid::now_v7().to_string();
+            let relay: RelayRow = sqlx::query_as(
+                "INSERT INTO relays (id, organization_id, name, url, region) \
+                 VALUES ($1, $2, $3, $4, $5) \
                  RETURNING id, organization_id, name, url, region, status, qad_enabled, access_mode, \
-                           to_char(last_heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_heartbeat_at, \
-                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+                           last_heartbeat_at, created_at",
             )
+            .bind(&id)
             .bind(org_id.as_deref())
             .bind(&name)
             .bind(&url)
             .bind(&region)
             .fetch_one(pool)
             .await?;
+            let relay = relay.into_summary()?;
 
             let token =
                 issue_relay_token(pool, org_id.as_deref(), relay.id, token_ttl_minutes).await?;
@@ -1413,7 +1513,7 @@ async fn run_relay(pool: &PgPool, command: RelayAdminCommand, json: bool) -> Res
             ensure_system_user(pool).await?;
             let (org_id,): (Option<String>,) =
                 sqlx::query_as("SELECT organization_id FROM relays WHERE id = $1")
-                    .bind(relay_id)
+                    .bind(relay_id.to_string())
                     .fetch_one(pool)
                     .await
                     .context("relay not found")?;
@@ -1426,7 +1526,7 @@ async fn run_relay(pool: &PgPool, command: RelayAdminCommand, json: bool) -> Res
         }
         RelayAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM relays WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1437,24 +1537,24 @@ async fn run_relay(pool: &PgPool, command: RelayAdminCommand, json: bool) -> Res
 }
 
 async fn issue_relay_token(
-    pool: &PgPool,
+    pool: &SqlitePool,
     org_id: Option<&str>,
     relay_id: Uuid,
     ttl_minutes: i64,
 ) -> Result<IssuedToken> {
     let raw = generate_secret_token("wr");
     let token_hash = hash_token(&raw);
-    let (expires_at,): (String,) = sqlx::query_as(
+    let expires_at = offset_rfc3339(ttl_minutes * 60);
+    sqlx::query(
         "INSERT INTO relay_registration_tokens (token_hash, organization_id, relay_id, created_by, expires_at) \
-         VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5)) \
-         RETURNING to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(&token_hash)
     .bind(org_id)
-    .bind(relay_id)
+    .bind(relay_id.to_string())
     .bind(SYSTEM_USER_ID)
-    .bind(ttl_minutes as i32)
-    .fetch_one(pool)
+    .bind(&expires_at)
+    .execute(pool)
     .await?;
     Ok(IssuedToken {
         id: relay_id,
@@ -1464,7 +1564,7 @@ async fn issue_relay_token(
     })
 }
 
-async fn run_device(pool: &PgPool, command: DeviceAdminCommand, json: bool) -> Result<()> {
+async fn run_device(pool: &SqlitePool, command: DeviceAdminCommand, json: bool) -> Result<()> {
     match command {
         DeviceAdminCommand::List { org } => {
             let org_id = match org {
@@ -1556,7 +1656,7 @@ async fn run_device(pool: &PgPool, command: DeviceAdminCommand, json: bool) -> R
     Ok(())
 }
 
-async fn run_tunnel(pool: &PgPool, command: TunnelAdminCommand, json: bool) -> Result<()> {
+async fn run_tunnel(pool: &SqlitePool, command: TunnelAdminCommand, json: bool) -> Result<()> {
     match command {
         TunnelAdminCommand::List { org, active_only } => {
             let org_id = match org {
@@ -1597,7 +1697,7 @@ async fn run_tunnel(pool: &PgPool, command: TunnelAdminCommand, json: bool) -> R
         }
         TunnelAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM tunnels WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1628,7 +1728,7 @@ async fn run_tunnel(pool: &PgPool, command: TunnelAdminCommand, json: bool) -> R
     Ok(())
 }
 
-async fn run_token(pool: &PgPool, command: TokenAdminCommand, json: bool) -> Result<()> {
+async fn run_token(pool: &SqlitePool, command: TokenAdminCommand, json: bool) -> Result<()> {
     match command {
         TokenAdminCommand::List { network } => {
             let rows = list_tokens(pool, network).await?;
@@ -1652,24 +1752,25 @@ async fn run_token(pool: &PgPool, command: TokenAdminCommand, json: bool) -> Res
             ensure_system_user(pool).await?;
             let (org_id,): (String,) =
                 sqlx::query_as("SELECT organization_id FROM networks WHERE id = $1")
-                    .bind(network)
+                    .bind(network.to_string())
                     .fetch_one(pool)
                     .await
                     .context("network not found")?;
             let raw = generate_secret_token("wt");
             let token_hash = hash_token(&raw);
-            let (expires_at,): (String,) = sqlx::query_as(
+            let expires_at = offset_rfc3339(ttl_minutes * 60);
+            let tags_json = serde_json::to_string(&tags)?;
+            sqlx::query(
                 "INSERT INTO enrollment_tokens (token_hash, organization_id, network_id, created_by, tags, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, now() + make_interval(mins => $6)) \
-                 RETURNING to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(&token_hash)
             .bind(&org_id)
-            .bind(network)
+            .bind(network.to_string())
             .bind(SYSTEM_USER_ID)
-            .bind(&tags)
-            .bind(ttl_minutes as i32)
-            .fetch_one(pool)
+            .bind(&tags_json)
+            .bind(&expires_at)
+            .execute(pool)
             .await?;
 
             let out = serde_json::json!({
@@ -1714,7 +1815,7 @@ mod tests {
 
     #[test]
     fn embedded_migrations_are_ordered_and_clean() {
-        assert_eq!(MIGRATIONS.len(), 20);
+        assert!(!MIGRATIONS.is_empty());
         for (name, sql) in MIGRATIONS {
             assert!(!sql.trim().is_empty(), "migration {name} is empty");
             assert!(
@@ -1726,6 +1827,24 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
+    }
+
+    #[tokio::test]
+    async fn migrations_apply_cleanly_to_in_memory_sqlite() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("connect in-memory sqlite");
+        let first = run_migrations(&pool).await.expect("apply migrations");
+        assert_eq!(first.applied.len(), MIGRATIONS.len());
+        assert!(first.skipped.is_empty());
+
+        let second = run_migrations(&pool)
+            .await
+            .expect("re-run migrations idempotently");
+        assert!(second.applied.is_empty());
+        assert_eq!(second.skipped.len(), MIGRATIONS.len());
     }
 
     #[test]

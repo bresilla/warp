@@ -7,12 +7,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use uuid::Uuid;
 
 use crate::server::control::state::SharedState;
 use crate::server::control::token_hash::hash_token;
 
-type RegistrationTokenRow = (Uuid, String, String, bool, Option<String>);
+type RegistrationTokenRow = (String, String, String, bool, Option<String>);
 
 fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
@@ -95,14 +94,16 @@ pub async fn connectivity_relay_register_handler(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
     };
 
+    let now = crate::server::control::db::now_rfc3339();
     let row: Option<RegistrationTokenRow> = match sqlx::query_as(
         "SELECT t.relay_id, r.name, r.url, t.used_at IS NOT NULL, t.organization_id \
          FROM relay_registration_tokens t \
          JOIN relays r ON r.id = t.relay_id \
-         WHERE t.token_hash = $1 AND t.expires_at > now() \
+         WHERE t.token_hash = $1 AND t.expires_at > $2 \
            AND (r.suspended_at IS NULL)",
     )
     .bind(&token_hash)
+    .bind(&now)
     .fetch_optional(&mut *tx)
     .await
     {
@@ -120,15 +121,16 @@ pub async fn connectivity_relay_register_handler(
     if let Err(e) = sqlx::query(
         "UPDATE relays SET url = $2, region = $3, qad_enabled = $4, \
          metrics_url = $5, access_mode = $6, status = 'healthy', \
-         last_heartbeat_at = now(), updated_at = now() \
+         last_heartbeat_at = $7, updated_at = $7 \
          WHERE id = $1",
     )
-    .bind(relay_id)
+    .bind(&relay_id)
     .bind(&body.url)
     .bind(&body.region)
     .bind(body.qad_enabled)
     .bind(body.metrics_url.as_deref())
     .bind(access_mode)
+    .bind(&now)
     .execute(&mut *tx)
     .await
     {
@@ -136,12 +138,12 @@ pub async fn connectivity_relay_register_handler(
     }
 
     if !was_used
-        && let Err(e) = sqlx::query(
-            "UPDATE relay_registration_tokens SET used_at = now() WHERE token_hash = $1",
-        )
-        .bind(&token_hash)
-        .execute(&mut *tx)
-        .await
+        && let Err(e) =
+            sqlx::query("UPDATE relay_registration_tokens SET used_at = $2 WHERE token_hash = $1")
+                .bind(&token_hash)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
     {
         return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
     }
@@ -154,7 +156,7 @@ pub async fn connectivity_relay_register_handler(
         let _ = crate::server::control::entity_notify::emit_relay_changed(
             &state.pool,
             org_id,
-            &relay_id.to_string(),
+            &relay_id,
         )
         .await;
     }
@@ -162,7 +164,7 @@ pub async fn connectivity_relay_register_handler(
     (
         StatusCode::OK,
         Json(ConnectivityRelayRegisterResponse {
-            relay_id: relay_id.to_string(),
+            relay_id,
             name,
             url: body.url,
             metering_enabled: false,
@@ -189,7 +191,7 @@ pub async fn connectivity_relay_heartbeat_handler(
     };
 
     let token_hash = hash_token(&token);
-    let row: Option<(Uuid, Option<String>)> = match sqlx::query_as(
+    let row: Option<(String, Option<String>)> = match sqlx::query_as(
         "SELECT r.id, r.organization_id FROM relays r \
          JOIN relay_registration_tokens t ON t.relay_id = r.id \
          WHERE t.token_hash = $1 \
@@ -214,21 +216,27 @@ pub async fn connectivity_relay_heartbeat_handler(
         .filter(|s| matches!(*s, "healthy" | "degraded" | "offline" | "pending"))
         .unwrap_or("healthy");
 
+    let now = crate::server::control::db::now_rfc3339();
     if let Err(e) = sqlx::query(
-        "UPDATE relays SET last_heartbeat_at = now(), status = $2, updated_at = now() \
+        "UPDATE relays SET last_heartbeat_at = $3, status = $2, updated_at = $3 \
          WHERE id = $1",
     )
-    .bind(relay_id)
+    .bind(&relay_id)
     .bind(status)
+    .bind(&now)
     .execute(&state.pool)
     .await
     {
         return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
     }
 
+    let metrics_json = body
+        .metrics
+        .unwrap_or_else(|| json!({ "ok": true }))
+        .to_string();
     if let Err(e) = sqlx::query("INSERT INTO relay_heartbeats (relay_id, metrics) VALUES ($1, $2)")
-        .bind(relay_id)
-        .bind(body.metrics.unwrap_or_else(|| json!({ "ok": true })))
+        .bind(&relay_id)
+        .bind(&metrics_json)
         .execute(&state.pool)
         .await
     {
@@ -239,7 +247,7 @@ pub async fn connectivity_relay_heartbeat_handler(
         let _ = crate::server::control::entity_notify::emit_relay_changed(
             &state.pool,
             org_id,
-            &relay_id.to_string(),
+            &relay_id,
         )
         .await;
     }

@@ -12,6 +12,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::server::control::auth::{AuthError, authenticate};
+use crate::server::control::db;
+use crate::server::control::pg_inet;
 use crate::server::control::state::SharedState;
 use crate::server::control::token_hash::hash_token;
 
@@ -20,14 +22,14 @@ fn err(code: StatusCode, msg: &str) -> Response {
 }
 
 type ActiveTunnelRow = (
-    Uuid,
+    String,
     String,
     String,
     i32,
     String,
     Option<String>,
     Option<String>,
-    Uuid,
+    String,
 );
 
 #[derive(Debug, Deserialize)]
@@ -89,18 +91,20 @@ pub async fn edge_register_handler(
     }
 
     let token_hash = hash_token(&token);
+    let now = db::now_rfc3339();
     let mut tx = match state.pool.begin().await {
         Ok(t) => t,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
     };
 
-    let row: Option<(Uuid, String, String, String, bool)> = match sqlx::query_as(
+    let row: Option<(String, String, String, String, bool)> = match sqlx::query_as(
         "SELECT t.edge_id, e.name, e.domain, e.kind, t.used_at IS NOT NULL \
              FROM edge_registration_tokens t \
              JOIN edges e ON e.id = t.edge_id \
-             WHERE t.token_hash = $1 AND t.expires_at > now()",
+             WHERE t.token_hash = $1 AND t.expires_at > $2",
     )
     .bind(&token_hash)
+    .bind(&now)
     .fetch_optional(&mut *tx)
     .await
     {
@@ -115,29 +119,30 @@ pub async fn edge_register_handler(
     // First use claims the token; reconnects with the same token are allowed
     // when the endpoint id matches the stored public_key.
     if was_used {
-        let existing: Option<String> =
-            match sqlx::query_scalar("SELECT public_key FROM edges WHERE id = $1")
-                .bind(edge_id)
+        let existing: Option<(Option<String>,)> =
+            match sqlx::query_as("SELECT public_key FROM edges WHERE id = $1")
+                .bind(&edge_id)
                 .fetch_optional(&mut *tx)
                 .await
             {
                 Ok(r) => r,
                 Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
             };
-        if existing.as_deref() != Some(body.endpoint_id.as_str()) {
+        if existing.and_then(|(pk,)| pk).as_deref() != Some(body.endpoint_id.as_str()) {
             return err(StatusCode::UNAUTHORIZED, "edge token already used");
         }
     }
 
     if let Err(e) = sqlx::query(
         "UPDATE edges SET public_key = $2, status = 'healthy', \
-         last_heartbeat_at = now(), updated_at = now(), \
-         public_ip = COALESCE($3::inet, public_ip) \
+         last_heartbeat_at = $4, updated_at = $4, \
+         public_ip = COALESCE($3, public_ip) \
          WHERE id = $1",
     )
-    .bind(edge_id)
+    .bind(&edge_id)
     .bind(&body.endpoint_id)
     .bind(body.public_ip.as_deref())
+    .bind(&now)
     .execute(&mut *tx)
     .await
     {
@@ -146,8 +151,9 @@ pub async fn edge_register_handler(
 
     if !was_used
         && let Err(e) =
-            sqlx::query("UPDATE edge_registration_tokens SET used_at = now() WHERE token_hash = $1")
+            sqlx::query("UPDATE edge_registration_tokens SET used_at = $2 WHERE token_hash = $1")
                 .bind(&token_hash)
+                .bind(&now)
                 .execute(&mut *tx)
                 .await
     {
@@ -163,7 +169,7 @@ pub async fn edge_register_handler(
     (
         StatusCode::OK,
         Json(EdgeRegisterResponse {
-            edge_id: edge_id.to_string(),
+            edge_id,
             name,
             domain,
             metering_enabled,
@@ -190,7 +196,7 @@ pub async fn edge_heartbeat_handler(
     };
 
     let token_hash = hash_token(&token);
-    let edge_id: Option<Uuid> = match sqlx::query_scalar(
+    let edge_id: Option<String> = match sqlx::query_scalar(
         "SELECT e.id FROM edges e \
          JOIN edge_registration_tokens t ON t.edge_id = e.id \
          WHERE t.token_hash = $1 AND e.public_key = $2 \
@@ -209,45 +215,78 @@ pub async fn edge_heartbeat_handler(
         return err(StatusCode::UNAUTHORIZED, "unknown edge");
     };
 
-    if let Err(e) = sqlx::query(
-        "UPDATE edges SET last_heartbeat_at = now(), active_tunnels = $2, \
-         status = 'healthy', updated_at = now(), \
-         metadata = CASE \
-           WHEN $3::text IS NOT NULL THEN \
-             COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('certValidUntil', to_jsonb($3::text)) \
-           ELSE metadata \
-         END \
+    let now = db::now_rfc3339();
+    if let Some(cert_valid_until) = body.cert_valid_until.as_deref() {
+        let existing_meta: Option<String> =
+            sqlx::query_scalar("SELECT metadata FROM edges WHERE id = $1")
+                .bind(&edge_id)
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or(None);
+        let mut obj = existing_meta
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert(
+            "certValidUntil".into(),
+            serde_json::Value::String(cert_valid_until.to_string()),
+        );
+        let meta_str = serde_json::to_string(&serde_json::Value::Object(obj))
+            .unwrap_or_else(|_| "{}".to_string());
+        if let Err(e) = sqlx::query(
+            "UPDATE edges SET last_heartbeat_at = $3, active_tunnels = $2, \
+             status = 'healthy', updated_at = $3, metadata = $4 \
+             WHERE id = $1",
+        )
+        .bind(&edge_id)
+        .bind(body.active_tunnels as i32)
+        .bind(&now)
+        .bind(&meta_str)
+        .execute(&state.pool)
+        .await
+        {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        }
+    } else if let Err(e) = sqlx::query(
+        "UPDATE edges SET last_heartbeat_at = $3, active_tunnels = $2, \
+         status = 'healthy', updated_at = $3 \
          WHERE id = $1",
     )
-    .bind(edge_id)
+    .bind(&edge_id)
     .bind(body.active_tunnels as i32)
-    .bind(body.cert_valid_until.as_deref())
+    .bind(&now)
     .execute(&state.pool)
     .await
     {
         return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
     }
 
-    if let Err(e) =
-        sqlx::query("INSERT INTO edge_heartbeats (edge_id, active_tunnels) VALUES ($1, $2)")
-            .bind(edge_id)
-            .bind(body.active_tunnels as i32)
-            .execute(&state.pool)
-            .await
+    let hb_id = Uuid::new_v4().to_string();
+    if let Err(e) = sqlx::query(
+        "INSERT INTO edge_heartbeats (id, edge_id, active_tunnels, recorded_at) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&hb_id)
+    .bind(&edge_id)
+    .bind(body.active_tunnels as i32)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
     {
         tracing::warn!(?e, %edge_id, "failed to record edge heartbeat history");
     }
 
     if let Ok(Some(org_id)) =
         sqlx::query_scalar::<_, String>("SELECT organization_id FROM edges WHERE id = $1")
-            .bind(edge_id)
+            .bind(&edge_id)
             .fetch_optional(&state.pool)
             .await
     {
         let _ = crate::server::control::entity_notify::emit_edge_changed(
             &state.pool,
             &org_id,
-            &edge_id.to_string(),
+            &edge_id,
         )
         .await;
     }
@@ -259,7 +298,7 @@ pub async fn edge_heartbeat_handler(
          JOIN tunnel_secrets s ON s.tunnel_id = t.id \
          WHERE t.edge_id = $1 AND t.status IN ('connecting', 'active')",
     )
-    .bind(edge_id)
+    .bind(&edge_id)
     .fetch_all(&state.pool)
     .await
     {
@@ -279,7 +318,7 @@ pub async fn edge_heartbeat_handler(
         network_id,
     ) in tunnels
     {
-        let redirect_rules: Vec<(String, i32, Option<String>, Option<ipnetwork::IpNetwork>)> =
+        let redirect_rules: Vec<(String, i32, Option<String>, Option<String>)> =
             match sqlx::query_as(
                 "SELECT r.path_pattern, r.target_port, r.target_endpoint_id, m.assigned_ip \
                  FROM tunnel_routing_rules r \
@@ -290,8 +329,8 @@ pub async fn edge_heartbeat_handler(
                  WHERE r.tunnel_id = $1 AND r.kind = 'path' \
                  ORDER BY r.priority DESC, r.created_at ASC",
             )
-            .bind(tunnel_id)
-            .bind(network_id)
+            .bind(&tunnel_id)
+            .bind(&network_id)
             .fetch_all(&state.pool)
             .await
             {
@@ -302,31 +341,30 @@ pub async fn edge_heartbeat_handler(
                 }
             };
 
-        let port_mappings: Vec<(i32, i32, Option<String>, Option<ipnetwork::IpNetwork>)> =
-            match sqlx::query_as(
-                "SELECT r.external_port, r.target_port, r.target_endpoint_id, m.assigned_ip \
-                 FROM tunnel_routing_rules r \
-                 LEFT JOIN network_memberships m \
-                   ON m.endpoint_id = r.target_endpoint_id \
-                  AND m.network_id = $2 \
-                  AND m.status = 'active' \
-                 WHERE r.tunnel_id = $1 AND r.kind = 'port' \
-                 ORDER BY r.external_port ASC",
-            )
-            .bind(tunnel_id)
-            .bind(network_id)
-            .fetch_all(&state.pool)
-            .await
-            {
-                Ok(rows) => rows,
-                Err(e) => {
-                    tracing::warn!(?e, %tunnel_id, "failed to load port mappings for heartbeat");
-                    Vec::new()
-                }
-            };
+        let port_mappings: Vec<(i32, i32, Option<String>, Option<String>)> = match sqlx::query_as(
+            "SELECT r.external_port, r.target_port, r.target_endpoint_id, m.assigned_ip \
+             FROM tunnel_routing_rules r \
+             LEFT JOIN network_memberships m \
+               ON m.endpoint_id = r.target_endpoint_id \
+              AND m.network_id = $2 \
+              AND m.status = 'active' \
+             WHERE r.tunnel_id = $1 AND r.kind = 'port' \
+             ORDER BY r.external_port ASC",
+        )
+        .bind(&tunnel_id)
+        .bind(&network_id)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(?e, %tunnel_id, "failed to load port mappings for heartbeat");
+                Vec::new()
+            }
+        };
 
         tunnel_auth.push(json!({
-            "tunnelId": tunnel_id.to_string(),
+            "tunnelId": tunnel_id,
             "subdomain": subdomain,
             "authToken": auth_token,
             "localPort": local_port,
@@ -338,8 +376,11 @@ pub async fn edge_heartbeat_handler(
                     "pathPattern": path_pattern,
                     "targetPort": target_port,
                 });
-                if let Some(ip) = assigned_ip {
-                    rule["targetIpv4"] = json!(ip.ip().to_string());
+                if let Some(ip) = assigned_ip
+                    .as_deref()
+                    .and_then(|raw| pg_inet::parse_ipv4_addr(raw).ok())
+                {
+                    rule["targetIpv4"] = json!(ip.to_string());
                 }
                 rule
             }).collect::<Vec<_>>(),
@@ -348,8 +389,11 @@ pub async fn edge_heartbeat_handler(
                     "externalPort": external_port,
                     "targetPort": target_port,
                 });
-                if let Some(ip) = assigned_ip {
-                    mapping["targetIpv4"] = json!(ip.ip().to_string());
+                if let Some(ip) = assigned_ip
+                    .as_deref()
+                    .and_then(|raw| pg_inet::parse_ipv4_addr(raw).ok())
+                {
+                    mapping["targetIpv4"] = json!(ip.to_string());
                 }
                 mapping
             }).collect::<Vec<_>>(),
@@ -424,7 +468,7 @@ pub async fn create_tunnel_handler(
         return err(StatusCode::BAD_REQUEST, "protocol must be https or tcp");
     }
 
-    let membership: Option<(Uuid,)> = match sqlx::query_as(
+    let membership: Option<(String,)> = match sqlx::query_as(
         "SELECT network_id FROM network_memberships \
          WHERE endpoint_id = $1 AND status = 'active' LIMIT 1",
     )
@@ -435,30 +479,38 @@ pub async fn create_tunnel_handler(
         Ok(r) => r,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
     };
-    let Some((network_id,)) = membership else {
+    let Some((network_id_str,)) = membership else {
         return err(StatusCode::FORBIDDEN, "no active network membership");
     };
-
-    let hostname: String = match sqlx::query_scalar(
-        "SELECT COALESCE(metadata->>'hostname', 'app') FROM devices WHERE endpoint_id = $1",
-    )
-    .bind(&auth.endpoint_id)
-    .fetch_one(&state.pool)
-    .await
-    {
-        Ok(h) => h,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+    let network_id = match Uuid::parse_str(&network_id_str) {
+        Ok(id) => id,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db uuid: {e}")),
     };
 
-    let edge_row: Option<(Uuid, String, Option<String>)> = match &body.edge {
+    let metadata_raw: String =
+        match sqlx::query_scalar("SELECT metadata FROM devices WHERE endpoint_id = $1")
+            .bind(&auth.endpoint_id)
+            .fetch_one(&state.pool)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        };
+    let hostname = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+        .ok()
+        .and_then(|v| v.get("hostname")?.as_str().map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "app".to_string());
+
+    let edge_row: Option<(String, String, Option<String>)> = match &body.edge {
         Some(spec) if Uuid::parse_str(spec).is_ok() => {
-            let id = Uuid::parse_str(spec).unwrap();
+            let id = Uuid::parse_str(spec).unwrap().to_string();
             match sqlx::query_as(
                 "SELECT id, domain, public_key FROM edges \
                  WHERE id = $1 AND organization_id = $2 \
                    AND status IN ('healthy', 'pending')",
             )
-            .bind(id)
+            .bind(&id)
             .bind(&auth.organization_id)
             .fetch_optional(&state.pool)
             .await
@@ -520,7 +572,7 @@ pub async fn create_tunnel_handler(
     };
     let max_tunnels = settings.as_ref().and_then(|(m, _)| *m).unwrap_or(10).max(1) as i64;
     let active_count: i64 = match sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM tunnels \
+        "SELECT count(*) FROM tunnels \
          WHERE endpoint_id = $1 AND status IN ('active', 'connecting')",
     )
     .bind(&auth.endpoint_id)
@@ -571,44 +623,45 @@ pub async fn create_tunnel_handler(
     let auth_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes);
     let auth_hash = hash_token(&auth_token);
 
-    let tunnel_id: Uuid = match sqlx::query_scalar(
+    let tunnel_id = Uuid::new_v4();
+    let tunnel_id_str = tunnel_id.to_string();
+    if let Err(e) = sqlx::query(
         "INSERT INTO tunnels \
-           (organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
+           (id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
             subdomain, public_hostname, status, edge_auth_hash) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'connecting', $9) \
-         RETURNING id",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'connecting', $10)",
     )
+    .bind(&tunnel_id_str)
     .bind(&auth.organization_id)
-    .bind(network_id)
+    .bind(&network_id_str)
     .bind(&auth.endpoint_id)
-    .bind(edge_id)
+    .bind(&edge_id)
     .bind(body.local_port as i32)
     .bind(&body.protocol)
     .bind(&subdomain)
     .bind(&public_hostname)
     .bind(&auth_hash)
-    .fetch_one(&state.pool)
+    .execute(&state.pool)
     .await
     {
-        Ok(id) => id,
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("tunnels_organization_subdomain_unique") {
-                return err(StatusCode::CONFLICT, "subdomain already in use");
-            }
-            return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        let msg = e.to_string();
+        if msg.contains("tunnels_organization_subdomain_unique")
+            || msg.contains("tunnels.organization_id, tunnels.subdomain")
+        {
+            return err(StatusCode::CONFLICT, "subdomain already in use");
         }
-    };
+        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+    }
 
     if let Err(e) =
         sqlx::query("INSERT INTO tunnel_secrets (tunnel_id, edge_auth_token) VALUES ($1, $2)")
-            .bind(tunnel_id)
+            .bind(&tunnel_id_str)
             .bind(&auth_token)
             .execute(&state.pool)
             .await
     {
         let _ = sqlx::query("DELETE FROM tunnels WHERE id = $1")
-            .bind(tunnel_id)
+            .bind(&tunnel_id_str)
             .execute(&state.pool)
             .await;
         return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
@@ -621,7 +674,7 @@ pub async fn create_tunnel_handler(
     (
         StatusCode::OK,
         Json(CreateTunnelResponse {
-            tunnel_id: tunnel_id.to_string(),
+            tunnel_id: tunnel_id_str,
             subdomain,
             public_hostname,
             protocol: body.protocol,
@@ -636,10 +689,10 @@ pub async fn create_tunnel_handler(
 }
 
 async fn load_redirect_rules(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::SqlitePool,
     tunnel_id: Uuid,
 ) -> Vec<crate::server::common::RedirectRule> {
-    let rows: Vec<(String, i32, Option<ipnetwork::IpNetwork>)> = match sqlx::query_as(
+    let rows: Vec<(String, i32, Option<String>)> = match sqlx::query_as(
         "SELECT r.path_pattern, r.target_port, m.assigned_ip \
          FROM tunnel_routing_rules r \
          JOIN tunnels t ON t.id = r.tunnel_id \
@@ -650,7 +703,7 @@ async fn load_redirect_rules(
          WHERE r.tunnel_id = $1 AND r.kind = 'path' \
          ORDER BY r.priority DESC, r.created_at ASC",
     )
-    .bind(tunnel_id)
+    .bind(tunnel_id.to_string())
     .fetch_all(pool)
     .await
     {
@@ -663,10 +716,9 @@ async fn load_redirect_rules(
     rows.into_iter()
         .filter_map(|(path_pattern, target_port, assigned_ip)| {
             u16::try_from(target_port).ok().map(|target_port| {
-                let target_ipv4 = assigned_ip.and_then(|ip| match ip.ip() {
-                    std::net::IpAddr::V4(v4) => Some(v4),
-                    _ => None,
-                });
+                let target_ipv4 = assigned_ip
+                    .as_deref()
+                    .and_then(|raw| pg_inet::parse_ipv4_addr(raw).ok());
                 crate::server::common::RedirectRule {
                     path_pattern,
                     target_port,
@@ -707,7 +759,7 @@ pub async fn create_subnet_route_handler(
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid cidr"),
     };
 
-    let membership: Option<(Uuid,)> = match sqlx::query_as(
+    let membership: Option<(String,)> = match sqlx::query_as(
         "SELECT network_id FROM network_memberships \
          WHERE endpoint_id = $1 AND status = 'active' LIMIT 1",
     )
@@ -718,21 +770,27 @@ pub async fn create_subnet_route_handler(
         Ok(r) => r,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
     };
-    let Some((network_id,)) = membership else {
+    let Some((network_id_str,)) = membership else {
         return err(StatusCode::FORBIDDEN, "no active network membership");
     };
+    let network_id = match Uuid::parse_str(&network_id_str) {
+        Ok(id) => id,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db uuid: {e}")),
+    };
 
-    let route_id: Uuid = match sqlx::query_scalar(
-        "INSERT INTO subnet_routes (endpoint_id, network_id, cidr, description, enabled) \
-         VALUES ($1, $2, $3::cidr, $4, true) \
+    let new_route_id = Uuid::new_v4().to_string();
+    let route_id: String = match sqlx::query_scalar(
+        "INSERT INTO subnet_routes (id, endpoint_id, network_id, cidr, description, enabled) \
+         VALUES ($1, $2, $3, $4, $5, 1) \
          ON CONFLICT (network_id, cidr) DO UPDATE \
            SET endpoint_id = EXCLUDED.endpoint_id, \
                description = COALESCE(EXCLUDED.description, subnet_routes.description), \
-               enabled = true \
+               enabled = 1 \
          RETURNING id",
     )
+    .bind(&new_route_id)
     .bind(&auth.endpoint_id)
-    .bind(network_id)
+    .bind(&network_id_str)
     .bind(cidr.to_string())
     .bind(body.description.as_deref())
     .fetch_one(&state.pool)
@@ -748,9 +806,9 @@ pub async fn create_subnet_route_handler(
         StatusCode::OK,
         Json(json!({
             "ok": true,
-            "id": route_id.to_string(),
+            "id": route_id,
             "cidr": cidr.to_string(),
-            "networkId": network_id.to_string(),
+            "networkId": network_id_str,
         })),
     )
         .into_response()
@@ -820,14 +878,16 @@ async fn tunnel_status_update_inner(
     status: &str,
     error: Option<&str>,
 ) -> Response {
+    let now = db::now_rfc3339();
     let res = sqlx::query(
-        "UPDATE tunnels SET status = $3, error_message = $4, updated_at = now() \
-         WHERE id = $1::uuid AND endpoint_id = $2",
+        "UPDATE tunnels SET status = $3, error_message = $4, updated_at = $5 \
+         WHERE id = $1 AND endpoint_id = $2",
     )
     .bind(tunnel_id)
     .bind(endpoint_id)
     .bind(status)
     .bind(error)
+    .bind(&now)
     .execute(&state.pool)
     .await;
 
@@ -891,7 +951,7 @@ pub async fn edge_traffic_handler(
     }
 
     let token_hash = hash_token(&token);
-    let edge_row: Option<(Uuid, String, String)> = match sqlx::query_as(
+    let edge_row: Option<(String, String, String)> = match sqlx::query_as(
         "SELECT e.id, e.organization_id, e.kind FROM edges e \
          JOIN edge_registration_tokens t ON t.edge_id = e.id \
          WHERE t.token_hash = $1 AND e.status <> 'disabled' \
@@ -917,14 +977,15 @@ pub async fn edge_traffic_handler(
             Ok(id) => id,
             Err(_) => continue,
         };
-        let ok: Option<(bool,)> = match sqlx::query_as(
-            "SELECT true FROM tunnels \
+        let tunnel_id_str = tunnel_id.to_string();
+        let ok: Option<(i32,)> = match sqlx::query_as(
+            "SELECT 1 FROM tunnels \
              WHERE id = $1 AND organization_id = $2 \
                AND (edge_id = $3 OR edge_id IS NULL)",
         )
-        .bind(tunnel_id)
+        .bind(&tunnel_id_str)
         .bind(&organization_id)
-        .bind(edge_id)
+        .bind(&edge_id)
         .fetch_optional(&state.pool)
         .await
         {
@@ -939,55 +1000,40 @@ pub async fn edge_traffic_handler(
         }
 
         let req_headers = if line.request_headers.is_null() {
-            json!({})
+            "{}".to_string()
         } else {
-            line.request_headers.clone()
+            serde_json::to_string(&line.request_headers).unwrap_or_else(|_| "{}".to_string())
         };
         let res_headers = if line.response_headers.is_null() {
-            json!({})
+            "{}".to_string()
         } else {
-            line.response_headers.clone()
+            serde_json::to_string(&line.response_headers).unwrap_or_else(|_| "{}".to_string())
         };
+        let log_id = Uuid::new_v4().to_string();
+        let created_at = line
+            .created_at
+            .map(|at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_else(db::now_rfc3339);
 
-        let res = if let Some(at) = line.created_at {
-            sqlx::query(
-                "INSERT INTO tunnel_request_logs \
-                   (tunnel_id, organization_id, method, path, status_code, latency_ms, \
-                    source_ip, request_headers, response_headers, created_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
-                         to_timestamp($10::double precision / 1000000.0))",
-            )
-            .bind(tunnel_id)
-            .bind(&organization_id)
-            .bind(&line.method)
-            .bind(&line.path)
-            .bind(line.status_code)
-            .bind(line.latency_ms)
-            .bind(line.source_ip.as_deref())
-            .bind(&req_headers)
-            .bind(&res_headers)
-            .bind(at.as_microsecond())
-            .execute(&state.pool)
-            .await
-        } else {
-            sqlx::query(
-                "INSERT INTO tunnel_request_logs \
-                   (tunnel_id, organization_id, method, path, status_code, latency_ms, \
-                    source_ip, request_headers, response_headers) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-            )
-            .bind(tunnel_id)
-            .bind(&organization_id)
-            .bind(&line.method)
-            .bind(&line.path)
-            .bind(line.status_code)
-            .bind(line.latency_ms)
-            .bind(line.source_ip.as_deref())
-            .bind(&req_headers)
-            .bind(&res_headers)
-            .execute(&state.pool)
-            .await
-        };
+        let res = sqlx::query(
+            "INSERT INTO tunnel_request_logs \
+               (id, tunnel_id, organization_id, method, path, status_code, latency_ms, \
+                source_ip, request_headers, response_headers, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(&log_id)
+        .bind(&tunnel_id_str)
+        .bind(&organization_id)
+        .bind(&line.method)
+        .bind(&line.path)
+        .bind(line.status_code)
+        .bind(line.latency_ms)
+        .bind(line.source_ip.as_deref())
+        .bind(&req_headers)
+        .bind(&res_headers)
+        .bind(&created_at)
+        .execute(&state.pool)
+        .await;
 
         match res {
             Ok(_) => {
@@ -997,17 +1043,19 @@ pub async fn edge_traffic_handler(
                     if bytes > 0 {
                         let month = jiff::Timestamp::now().strftime("%Y%m").to_string();
                         let month_i: i32 = month.parse().unwrap_or(0);
+                        let now = db::now_rfc3339();
                         if let Err(e) = sqlx::query(
                             "INSERT INTO org_usage_monthly \
                                (organization_id, month, relay_bytes, public_tunnel_bytes, updated_at) \
-                             VALUES ($1, $2, 0, $3, now()) \
+                             VALUES ($1, $2, 0, $3, $4) \
                              ON CONFLICT (organization_id, month) DO UPDATE SET \
                                public_tunnel_bytes = org_usage_monthly.public_tunnel_bytes + EXCLUDED.public_tunnel_bytes, \
-                               updated_at = now()",
+                               updated_at = EXCLUDED.updated_at",
                         )
                         .bind(&organization_id)
                         .bind(month_i)
                         .bind(bytes)
+                        .bind(&now)
                         .execute(&state.pool)
                         .await
                         {
@@ -1071,32 +1119,35 @@ pub async fn edge_usage_handler(State(state): State<SharedState>, req: Request<B
 
 /// Expire tunnels past TTL and push StopTunnel to agents.
 pub async fn expire_tunnels(state: &SharedState) -> anyhow::Result<()> {
-    let expired: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
-        "UPDATE tunnels SET status = 'expired', updated_at = now() \
-         WHERE expires_at IS NOT NULL AND expires_at < now() \
+    let now = db::now_rfc3339();
+    let expired: Vec<(String, String, String)> = sqlx::query_as(
+        "UPDATE tunnels SET status = 'expired', updated_at = $1 \
+         WHERE expires_at IS NOT NULL AND expires_at < $1 \
            AND status IN ('connecting', 'active') \
          RETURNING id, endpoint_id, network_id",
     )
+    .bind(&now)
     .fetch_all(&state.pool)
     .await?;
 
-    for (tunnel_id, endpoint_id, network_id) in expired {
+    for (tunnel_id, endpoint_id, network_id_str) in expired {
         state
             .ws_hub
             .push_to(
                 &endpoint_id,
                 crate::server::common::ws::ServerMsg::StopTunnel {
-                    tunnel_id: tunnel_id.to_string(),
+                    tunnel_id: tunnel_id.clone(),
                 },
             )
             .await;
+        if let Ok(network_id) = Uuid::parse_str(&network_id_str) {
+            let _ =
+                crate::server::control::pg_notify::emit_network_changed(&state.pool, network_id)
+                    .await;
+        }
         let _ =
-            crate::server::control::pg_notify::emit_network_changed(&state.pool, network_id).await;
-        let _ = crate::server::control::entity_notify::notify_tunnel_status(
-            &state.pool,
-            &tunnel_id.to_string(),
-        )
-        .await;
+            crate::server::control::entity_notify::notify_tunnel_status(&state.pool, &tunnel_id)
+                .await;
         tracing::info!(%tunnel_id, %endpoint_id, "tunnel expired by TTL");
     }
     Ok(())

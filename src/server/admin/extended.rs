@@ -8,14 +8,16 @@ use clap::Subcommand;
 use rand::RngExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::server::control::ca_crypto::resolve_ca_key;
+use crate::server::control::db::{now_rfc3339, offset_rfc3339};
 use crate::server::control::token_hash::hash_token;
 
 use super::{
-    DeviceSummary, MIGRATIONS, TunnelSummary, generate_secret_token, print_output, resolve_org_id,
+    DeviceSummary, MIGRATIONS, TunnelRow, TunnelSummary, generate_secret_token, parse_opt_uuid,
+    parse_uuid, print_output, resolve_org_id,
 };
 
 #[derive(Subcommand, Debug)]
@@ -308,7 +310,7 @@ pub struct ServeSummary {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize)]
 pub struct SubnetRouteSummary {
     pub id: Uuid,
     pub network_id: Uuid,
@@ -318,7 +320,30 @@ pub struct SubnetRouteSummary {
     pub enabled: bool,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
+struct SubnetRouteRow {
+    id: String,
+    network_id: String,
+    endpoint_id: String,
+    cidr: String,
+    description: String,
+    enabled: bool,
+}
+
+impl SubnetRouteRow {
+    fn into_summary(self) -> Result<SubnetRouteSummary> {
+        Ok(SubnetRouteSummary {
+            id: parse_uuid(&self.id)?,
+            network_id: parse_uuid(&self.network_id)?,
+            endpoint_id: self.endpoint_id,
+            cidr: self.cidr,
+            description: self.description,
+            enabled: self.enabled,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct HostnameRouteSummary {
     pub id: Uuid,
     pub network_id: Uuid,
@@ -328,7 +353,30 @@ pub struct HostnameRouteSummary {
     pub enabled: bool,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
+struct HostnameRouteRow {
+    id: String,
+    network_id: String,
+    endpoint_id: String,
+    hostname: String,
+    target_ip: String,
+    enabled: bool,
+}
+
+impl HostnameRouteRow {
+    fn into_summary(self) -> Result<HostnameRouteSummary> {
+        Ok(HostnameRouteSummary {
+            id: parse_uuid(&self.id)?,
+            network_id: parse_uuid(&self.network_id)?,
+            endpoint_id: self.endpoint_id,
+            hostname: self.hostname,
+            target_ip: self.target_ip,
+            enabled: self.enabled,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct DomainSummary {
     pub id: Uuid,
     pub organization_id: String,
@@ -338,6 +386,33 @@ pub struct DomainSummary {
     pub verified: bool,
     pub cert_valid_until: Option<String>,
     pub created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct DomainRow {
+    id: String,
+    organization_id: String,
+    domain: String,
+    edge_id: Option<String>,
+    tls_mode: String,
+    verified: bool,
+    cert_valid_until: Option<String>,
+    created_at: String,
+}
+
+impl DomainRow {
+    fn into_summary(self) -> Result<DomainSummary> {
+        Ok(DomainSummary {
+            id: parse_uuid(&self.id)?,
+            organization_id: self.organization_id,
+            domain: self.domain,
+            edge_id: parse_opt_uuid(self.edge_id)?,
+            tls_mode: self.tls_mode,
+            verified: self.verified,
+            cert_valid_until: self.cert_valid_until,
+            created_at: self.created_at,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -352,7 +427,7 @@ pub struct InternalCaSummary {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize)]
 pub struct SshSessionSummary {
     pub id: Uuid,
     pub organization_id: String,
@@ -363,6 +438,35 @@ pub struct SshSessionSummary {
     pub recorded: bool,
     pub started_at: String,
     pub ended_at: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SshSessionRow {
+    id: String,
+    organization_id: String,
+    source_endpoint_id: String,
+    target_endpoint_id: String,
+    target_user: String,
+    status: String,
+    recorded: bool,
+    started_at: String,
+    ended_at: Option<String>,
+}
+
+impl SshSessionRow {
+    fn into_summary(self) -> Result<SshSessionSummary> {
+        Ok(SshSessionSummary {
+            id: parse_uuid(&self.id)?,
+            organization_id: self.organization_id,
+            source_endpoint_id: self.source_endpoint_id,
+            target_endpoint_id: self.target_endpoint_id,
+            target_user: self.target_user,
+            status: self.status,
+            recorded: self.recorded,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -379,7 +483,7 @@ pub struct SshPolicySummary {
     pub priority: i32,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize)]
 pub struct TransferSummary {
     pub id: Uuid,
     pub organization_id: String,
@@ -389,6 +493,33 @@ pub struct TransferSummary {
     pub size_bytes: i64,
     pub status: String,
     pub created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct TransferRow {
+    id: String,
+    organization_id: String,
+    sender_endpoint_id: String,
+    receiver_endpoint_id: String,
+    filename: String,
+    size_bytes: i64,
+    status: String,
+    created_at: String,
+}
+
+impl TransferRow {
+    fn into_summary(self) -> Result<TransferSummary> {
+        Ok(TransferSummary {
+            id: parse_uuid(&self.id)?,
+            organization_id: self.organization_id,
+            sender_endpoint_id: self.sender_endpoint_id,
+            receiver_endpoint_id: self.receiver_endpoint_id,
+            filename: self.filename,
+            size_bytes: self.size_bytes,
+            status: self.status,
+            created_at: self.created_at,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -452,7 +583,7 @@ pub struct RoleSummary {
     pub permissions: Vec<String>,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize)]
 pub struct ApiKeySummary {
     pub id: Uuid,
     pub organization_id: String,
@@ -462,6 +593,33 @@ pub struct ApiKeySummary {
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
     pub created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct ApiKeyRow {
+    id: String,
+    organization_id: String,
+    name: String,
+    prefix: String,
+    scopes: String,
+    expires_at: Option<String>,
+    revoked_at: Option<String>,
+    created_at: String,
+}
+
+impl ApiKeyRow {
+    fn into_summary(self) -> Result<ApiKeySummary> {
+        Ok(ApiKeySummary {
+            id: parse_uuid(&self.id)?,
+            organization_id: self.organization_id,
+            name: self.name,
+            prefix: self.prefix,
+            scopes: serde_json::from_str(&self.scopes).unwrap_or_default(),
+            expires_at: self.expires_at,
+            revoked_at: self.revoked_at,
+            created_at: self.created_at,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -604,16 +762,8 @@ fn extract_cn_from_pem_or_default(pem: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
-async fn ensure_domains_table(pool: &PgPool) -> Result<()> {
-    sqlx::raw_sql(include_str!("../migrations/0020_organization_domains.sql"))
-        .execute(pool)
-        .await
-        .context("ensure organization_domains table")?;
-    Ok(())
-}
-
-async fn resolve_device_context(pool: &PgPool, endpoint_id: &str) -> Result<(String, Uuid)> {
-    let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+async fn resolve_device_context(pool: &SqlitePool, endpoint_id: &str) -> Result<(String, Uuid)> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT d.organization_id, nm.network_id \
          FROM devices d \
          LEFT JOIN network_memberships nm ON nm.endpoint_id = d.endpoint_id \
@@ -624,38 +774,44 @@ async fn resolve_device_context(pool: &PgPool, endpoint_id: &str) -> Result<(Str
     .await?;
     let (org_id, net_opt) = row.with_context(|| format!("device not found: {endpoint_id}"))?;
     let net_id = match net_opt {
-        Some(id) => id,
+        Some(id) => parse_uuid(&id)?,
         None => {
-            let fallback: Option<(Uuid,)> = sqlx::query_as(
+            let fallback: Option<(String,)> = sqlx::query_as(
                 "SELECT id FROM networks WHERE organization_id = $1 ORDER BY created_at ASC LIMIT 1",
             )
             .bind(&org_id)
             .fetch_optional(pool)
             .await?;
-            fallback
+            let raw = fallback
                 .map(|(id,)| id)
-                .context("device is not assigned to a network")?
+                .context("device is not assigned to a network")?;
+            parse_uuid(&raw)?
         }
     };
     Ok((org_id, net_id))
 }
 
-async fn resolve_org_network(pool: &PgPool, org_id: &str, network: Option<Uuid>) -> Result<Uuid> {
+async fn resolve_org_network(
+    pool: &SqlitePool,
+    org_id: &str,
+    network: Option<Uuid>,
+) -> Result<Uuid> {
     if let Some(id) = network {
         return Ok(id);
     }
-    let found: Option<(Uuid,)> = sqlx::query_as(
+    let found: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM networks WHERE organization_id = $1 ORDER BY created_at ASC LIMIT 1",
     )
     .bind(org_id)
     .fetch_optional(pool)
     .await?;
-    found
+    let raw = found
         .map(|(id,)| id)
-        .ok_or_else(|| anyhow::anyhow!("no network found in organization {org_id}"))
+        .ok_or_else(|| anyhow::anyhow!("no network found in organization {org_id}"))?;
+    parse_uuid(&raw)
 }
 
-pub async fn enrich_devices(pool: &PgPool, devices: &mut [DeviceSummary]) -> Result<()> {
+pub async fn enrich_devices(pool: &SqlitePool, devices: &mut [DeviceSummary]) -> Result<()> {
     if devices.is_empty() {
         return Ok(());
     }
@@ -668,14 +824,19 @@ pub async fn enrich_devices(pool: &PgPool, devices: &mut [DeviceSummary]) -> Res
         tags_map.entry(ep).or_default().push(tag);
     }
 
-    let meta_rows: Vec<(String, serde_json::Value, serde_json::Value, Option<String>)> =
-        sqlx::query_as("SELECT endpoint_id, labels, metadata, inactivity_ttl::text FROM devices")
-            .fetch_all(pool)
-            .await?;
+    let meta_rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT endpoint_id, labels, metadata, CAST(inactivity_ttl AS TEXT) FROM devices",
+    )
+    .fetch_all(pool)
+    .await?;
     let mut labels_map: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut os_map: HashMap<String, String> = HashMap::new();
     let mut ttl_map: HashMap<String, String> = HashMap::new();
-    for (ep, labels_val, meta_val, ttl) in meta_rows {
+    for (ep, labels_raw, meta_raw, ttl) in meta_rows {
+        let labels_val: serde_json::Value =
+            serde_json::from_str(&labels_raw).unwrap_or_else(|_| serde_json::json!({}));
+        let meta_val: serde_json::Value =
+            serde_json::from_str(&meta_raw).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(obj) = labels_val.as_object() {
             let map = obj
                 .iter()
@@ -718,7 +879,7 @@ pub async fn enrich_devices(pool: &PgPool, devices: &mut [DeviceSummary]) -> Res
 }
 
 pub async fn run_device_tag_add(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: String,
     tag: String,
     json: bool,
@@ -736,7 +897,7 @@ pub async fn run_device_tag_add(
 }
 
 pub async fn run_device_tag_remove(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: String,
     tag: String,
     json: bool,
@@ -754,25 +915,31 @@ pub async fn run_device_tag_remove(
 }
 
 pub async fn run_device_label_set(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: String,
     key: String,
     value: String,
     json: bool,
 ) -> Result<()> {
-    let res = sqlx::query(
-        "UPDATE devices \
-         SET labels = COALESCE(labels, '{}'::jsonb) || jsonb_build_object($2, to_jsonb($3::text)) \
-         WHERE endpoint_id = $1",
-    )
-    .bind(&endpoint_id)
-    .bind(&key)
-    .bind(&value)
-    .execute(pool)
-    .await?;
-    if res.rows_affected() == 0 {
+    let mut tx = pool.begin().await?;
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT labels FROM devices WHERE endpoint_id = $1")
+            .bind(&endpoint_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((labels_raw,)) = existing else {
         bail!("device not found: {endpoint_id}");
-    }
+    };
+    let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&labels_raw)
+        .unwrap_or_default();
+    map.insert(key.clone(), serde_json::Value::String(value.clone()));
+    let updated = serde_json::to_string(&map)?;
+    sqlx::query("UPDATE devices SET labels = $2 WHERE endpoint_id = $1")
+        .bind(&endpoint_id)
+        .bind(&updated)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     let out = serde_json::json!({ "endpoint_id": endpoint_id, "key": key, "value": value });
     print_output(json, &out, || {
         println!("set label {key}={value} on {endpoint_id}")
@@ -781,21 +948,30 @@ pub async fn run_device_label_set(
 }
 
 pub async fn run_device_label_delete(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: String,
     key: String,
     json: bool,
 ) -> Result<()> {
-    let res = sqlx::query(
-        "UPDATE devices SET labels = COALESCE(labels, '{}'::jsonb) - $2 WHERE endpoint_id = $1",
-    )
-    .bind(&endpoint_id)
-    .bind(&key)
-    .execute(pool)
-    .await?;
-    if res.rows_affected() == 0 {
+    let mut tx = pool.begin().await?;
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT labels FROM devices WHERE endpoint_id = $1")
+            .bind(&endpoint_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((labels_raw,)) = existing else {
         bail!("device not found: {endpoint_id}");
-    }
+    };
+    let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&labels_raw)
+        .unwrap_or_default();
+    map.remove(&key);
+    let updated = serde_json::to_string(&map)?;
+    sqlx::query("UPDATE devices SET labels = $2 WHERE endpoint_id = $1")
+        .bind(&endpoint_id)
+        .bind(&updated)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     let out = serde_json::json!({ "endpoint_id": endpoint_id, "deleted_key": key });
     print_output(json, &out, || {
         println!("deleted label {key} from {endpoint_id}")
@@ -804,20 +980,22 @@ pub async fn run_device_label_delete(
 }
 
 pub async fn run_device_exit_node(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: String,
     enabled: bool,
     json: bool,
 ) -> Result<()> {
     let (_org_id, net_id) = resolve_device_context(pool, &endpoint_id).await?;
+    let now = now_rfc3339();
     sqlx::query(
         "INSERT INTO exit_node_config (endpoint_id, network_id, enabled) \
          VALUES ($1, $2, $3) \
-         ON CONFLICT (endpoint_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
+         ON CONFLICT (endpoint_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = $4",
     )
     .bind(&endpoint_id)
-    .bind(net_id)
+    .bind(net_id.to_string())
     .bind(enabled)
+    .bind(&now)
     .execute(pool)
     .await?;
     let out = serde_json::json!({ "endpoint_id": endpoint_id, "exit_node": enabled });
@@ -828,7 +1006,7 @@ pub async fn run_device_exit_node(
 }
 
 pub async fn run_device_send_consent(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: String,
     mode: String,
     json: bool,
@@ -842,14 +1020,16 @@ pub async fn run_device_send_consent(
             .fetch_one(pool)
             .await
             .context("device not found")?;
+    let now = now_rfc3339();
     sqlx::query(
         "INSERT INTO endpoint_send_settings (endpoint_id, organization_id, consent_mode) \
          VALUES ($1, $2, $3) \
-         ON CONFLICT (endpoint_id) DO UPDATE SET consent_mode = EXCLUDED.consent_mode, updated_at = now()",
+         ON CONFLICT (endpoint_id) DO UPDATE SET consent_mode = EXCLUDED.consent_mode, updated_at = $4",
     )
     .bind(&endpoint_id)
     .bind(&org_id)
     .bind(&mode)
+    .bind(&now)
     .execute(pool)
     .await?;
     let out = serde_json::json!({ "endpoint_id": endpoint_id, "consent_mode": mode });
@@ -859,7 +1039,7 @@ pub async fn run_device_send_consent(
     Ok(())
 }
 
-pub async fn run_route(pool: &PgPool, command: RouteAdminCommand, json: bool) -> Result<()> {
+pub async fn run_route(pool: &SqlitePool, command: RouteAdminCommand, json: bool) -> Result<()> {
     match command {
         RouteAdminCommand::SubnetAdd {
             network,
@@ -867,24 +1047,27 @@ pub async fn run_route(pool: &PgPool, command: RouteAdminCommand, json: bool) ->
             cidr,
             description,
         } => {
-            let row: SubnetRouteSummary = sqlx::query_as(
-                "INSERT INTO subnet_routes (endpoint_id, network_id, cidr, description, enabled) \
-                 VALUES ($1, $2, $3::cidr, $4, true) \
-                 RETURNING id, network_id, endpoint_id, cidr::text AS cidr, COALESCE(description, '') AS description, enabled",
+            let id = Uuid::now_v7().to_string();
+            let row: SubnetRouteRow = sqlx::query_as(
+                "INSERT INTO subnet_routes (id, endpoint_id, network_id, cidr, description, enabled) \
+                 VALUES ($1, $2, $3, $4, $5, 1) \
+                 RETURNING id, network_id, endpoint_id, cidr, COALESCE(description, '') AS description, enabled",
             )
+            .bind(&id)
             .bind(&endpoint)
-            .bind(network)
+            .bind(network.to_string())
             .bind(&cidr)
             .bind(&description)
             .fetch_one(pool)
             .await?;
+            let row = row.into_summary()?;
             print_output(json, &row, || {
                 println!("added subnet route {} ({})", row.cidr, row.id)
             })?;
         }
         RouteAdminCommand::SubnetDelete { id } => {
             sqlx::query("DELETE FROM subnet_routes WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -896,24 +1079,27 @@ pub async fn run_route(pool: &PgPool, command: RouteAdminCommand, json: bool) ->
             hostname,
             target_ip,
         } => {
-            let row: HostnameRouteSummary = sqlx::query_as(
-                "INSERT INTO hostname_routes (endpoint_id, network_id, hostname, target_ip, enabled) \
-                 VALUES ($1, $2, $3, $4::inet, true) \
-                 RETURNING id, network_id, endpoint_id, hostname, COALESCE(host(target_ip), '') AS target_ip, enabled",
+            let id = Uuid::now_v7().to_string();
+            let row: HostnameRouteRow = sqlx::query_as(
+                "INSERT INTO hostname_routes (id, endpoint_id, network_id, hostname, target_ip, enabled) \
+                 VALUES ($1, $2, $3, $4, $5, 1) \
+                 RETURNING id, network_id, endpoint_id, hostname, COALESCE(target_ip, '') AS target_ip, enabled",
             )
+            .bind(&id)
             .bind(&endpoint)
-            .bind(network)
+            .bind(network.to_string())
             .bind(&hostname)
             .bind(&target_ip)
             .fetch_one(pool)
             .await?;
+            let row = row.into_summary()?;
             print_output(json, &row, || {
                 println!("added hostname route {} -> {}", row.hostname, row.target_ip)
             })?;
         }
         RouteAdminCommand::HostnameDelete { id } => {
             sqlx::query("DELETE FROM hostname_routes WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -925,7 +1111,7 @@ pub async fn run_route(pool: &PgPool, command: RouteAdminCommand, json: bool) ->
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tunnel_create(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint: String,
     local_port: i32,
     protocol: String,
@@ -938,7 +1124,7 @@ pub async fn run_tunnel_create(
     let (org_id, net_id) = resolve_device_context(pool, &endpoint).await?;
     let edge_domain = if let Some(edge_id) = edge {
         let found: Option<(String,)> = sqlx::query_as("SELECT domain FROM edges WHERE id = $1")
-            .bind(edge_id)
+            .bind(edge_id.to_string())
             .fetch_optional(pool)
             .await?;
         found.map(|(d,)| d).unwrap_or(domain)
@@ -946,18 +1132,19 @@ pub async fn run_tunnel_create(
         domain
     };
     let public_hostname = format!("{subdomain}.{edge_domain}");
-    let row: TunnelSummary = sqlx::query_as(
-        "INSERT INTO tunnels (organization_id, network_id, endpoint_id, edge_id, local_port, protocol, subdomain, public_hostname, status, basic_auth_user) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9) \
+    let id = Uuid::now_v7().to_string();
+    let row: TunnelRow = sqlx::query_as(
+        "INSERT INTO tunnels (id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, subdomain, public_hostname, status, basic_auth_user) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10) \
          RETURNING id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
                    subdomain, public_hostname, status, basic_auth_user, error_message, \
-                   to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                   to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+                   expires_at, created_at",
     )
+    .bind(&id)
     .bind(&org_id)
-    .bind(net_id)
+    .bind(net_id.to_string())
     .bind(&endpoint)
-    .bind(edge)
+    .bind(edge.map(|e| e.to_string()))
     .bind(local_port)
     .bind(&protocol)
     .bind(&subdomain)
@@ -965,6 +1152,7 @@ pub async fn run_tunnel_create(
     .bind(basic_auth_user.as_deref())
     .fetch_one(pool)
     .await?;
+    let row: TunnelSummary = row.into_summary()?;
     print_output(json, &row, || {
         println!("created tunnel {} ({})", row.public_hostname, row.id)
     })?;
@@ -972,7 +1160,7 @@ pub async fn run_tunnel_create(
 }
 
 pub async fn run_tunnel_rule_add(
-    pool: &PgPool,
+    pool: &SqlitePool,
     tunnel_id: Uuid,
     kind: String,
     match_pattern: String,
@@ -981,7 +1169,7 @@ pub async fn run_tunnel_rule_add(
     json: bool,
 ) -> Result<()> {
     let (org_id,): (String,) = sqlx::query_as("SELECT organization_id FROM tunnels WHERE id = $1")
-        .bind(tunnel_id)
+        .bind(tunnel_id.to_string())
         .fetch_one(pool)
         .await
         .context("tunnel not found")?;
@@ -994,12 +1182,15 @@ pub async fn run_tunnel_rule_add(
     } else {
         (Some(match_pattern.clone()), None)
     };
-    let (id, priority): (Uuid, i32) = sqlx::query_as(
-        "INSERT INTO tunnel_routing_rules (tunnel_id, organization_id, kind, priority, path_pattern, external_port, target_port) \
-         VALUES ($1, $2, $3, 100, $4, $5, $6) \
-         RETURNING id, priority",
+    let id = Uuid::now_v7();
+    let id_str = id.to_string();
+    let (priority,): (i32,) = sqlx::query_as(
+        "INSERT INTO tunnel_routing_rules (id, tunnel_id, organization_id, kind, priority, path_pattern, external_port, target_port) \
+         VALUES ($1, $2, $3, $4, 100, $5, $6, $7) \
+         RETURNING priority",
     )
-    .bind(tunnel_id)
+    .bind(&id_str)
+    .bind(tunnel_id.to_string())
     .bind(&org_id)
     .bind(&kind)
     .bind(path_pattern.as_deref())
@@ -1021,9 +1212,9 @@ pub async fn run_tunnel_rule_add(
     Ok(())
 }
 
-pub async fn run_tunnel_rule_delete(pool: &PgPool, id: Uuid, json: bool) -> Result<()> {
+pub async fn run_tunnel_rule_delete(pool: &SqlitePool, id: Uuid, json: bool) -> Result<()> {
     sqlx::query("DELETE FROM tunnel_routing_rules WHERE id = $1")
-        .bind(id)
+        .bind(id.to_string())
         .execute(pool)
         .await?;
     let out = serde_json::json!({ "deleted": id });
@@ -1031,7 +1222,7 @@ pub async fn run_tunnel_rule_delete(pool: &PgPool, id: Uuid, json: bool) -> Resu
     Ok(())
 }
 
-pub async fn run_serve(pool: &PgPool, command: ServeAdminCommand, json: bool) -> Result<()> {
+pub async fn run_serve(pool: &SqlitePool, command: ServeAdminCommand, json: bool) -> Result<()> {
     match command {
         ServeAdminCommand::Create {
             endpoint,
@@ -1042,19 +1233,23 @@ pub async fn run_serve(pool: &PgPool, command: ServeAdminCommand, json: bool) ->
             allowed_tags,
         } => {
             let (org_id, net_id) = resolve_device_context(pool, &endpoint).await?;
-            let (id, created_at): (Uuid, String) = sqlx::query_as(
-                "INSERT INTO serves (organization_id, network_id, endpoint_id, local_port, protocol, internal_hostname, status, access_mode, allowed_tags) \
-                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8) \
-                 RETURNING id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            let id = Uuid::now_v7();
+            let id_str = id.to_string();
+            let allowed_tags_json = serde_json::to_string(&allowed_tags)?;
+            let (created_at,): (String,) = sqlx::query_as(
+                "INSERT INTO serves (id, organization_id, network_id, endpoint_id, local_port, protocol, internal_hostname, status, access_mode, allowed_tags) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9) \
+                 RETURNING created_at",
             )
+            .bind(&id_str)
             .bind(&org_id)
-            .bind(net_id)
+            .bind(net_id.to_string())
             .bind(&endpoint)
             .bind(local_port)
             .bind(&protocol)
             .bind(&hostname)
             .bind(&access_mode)
-            .bind(&allowed_tags)
+            .bind(&allowed_tags_json)
             .fetch_one(pool)
             .await?;
             let out = ServeSummary {
@@ -1077,7 +1272,7 @@ pub async fn run_serve(pool: &PgPool, command: ServeAdminCommand, json: bool) ->
         }
         ServeAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM serves WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1087,15 +1282,15 @@ pub async fn run_serve(pool: &PgPool, command: ServeAdminCommand, json: bool) ->
     Ok(())
 }
 
-pub async fn run_ssh(pool: &PgPool, command: SshAdminCommand, json: bool) -> Result<()> {
+pub async fn run_ssh(pool: &SqlitePool, command: SshAdminCommand, json: bool) -> Result<()> {
     match command {
         SshAdminCommand::Kill { id } => {
-            sqlx::query(
-                "UPDATE ssh_sessions SET status = 'killed', ended_at = now() WHERE id = $1",
-            )
-            .bind(id)
-            .execute(pool)
-            .await?;
+            let now = now_rfc3339();
+            sqlx::query("UPDATE ssh_sessions SET status = 'killed', ended_at = $2 WHERE id = $1")
+                .bind(id.to_string())
+                .bind(&now)
+                .execute(pool)
+                .await?;
             let out = serde_json::json!({ "terminated": id });
             print_output(json, &out, || println!("terminated ssh session {id}"))?;
         }
@@ -1112,20 +1307,18 @@ pub async fn run_ssh(pool: &PgPool, command: SshAdminCommand, json: bool) -> Res
             let org_id = resolve_org_id(pool, &org).await?;
             let net_id = resolve_org_network(pool, &org_id, network).await?;
             let db_action = if action == "deny" { "deny" } else { "accept" };
-            let src_json = selector_to_json(&src, Some(&name));
-            let dst_json = selector_to_json(&dst, None);
-            let users_json = serde_json::Value::Array(
-                allowed_users
-                    .iter()
-                    .map(|u| serde_json::Value::String(u.clone()))
-                    .collect(),
-            );
-            let (id, priority): (Uuid, i32) = sqlx::query_as(
-                "INSERT INTO ssh_policies (network_id, src_selector, dst_selector, action, users, record, priority) \
-                 VALUES ($1, $2, $3, $4, $5, $6, 100) \
-                 RETURNING id, priority",
+            let src_json = serde_json::to_string(&selector_to_json(&src, Some(&name)))?;
+            let dst_json = serde_json::to_string(&selector_to_json(&dst, None))?;
+            let users_json = serde_json::to_string(&allowed_users)?;
+            let id = Uuid::now_v7();
+            let id_str = id.to_string();
+            let (priority,): (i32,) = sqlx::query_as(
+                "INSERT INTO ssh_policies (id, network_id, src_selector, dst_selector, action, users, record, priority) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 100) \
+                 RETURNING priority",
             )
-            .bind(net_id)
+            .bind(&id_str)
+            .bind(net_id.to_string())
             .bind(&src_json)
             .bind(&dst_json)
             .bind(db_action)
@@ -1153,7 +1346,7 @@ pub async fn run_ssh(pool: &PgPool, command: SshAdminCommand, json: bool) -> Res
         }
         SshAdminCommand::PolicyDelete { id } => {
             sqlx::query("DELETE FROM ssh_policies WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1163,7 +1356,11 @@ pub async fn run_ssh(pool: &PgPool, command: SshAdminCommand, json: bool) -> Res
     Ok(())
 }
 
-pub async fn run_transfer(pool: &PgPool, command: TransferAdminCommand, json: bool) -> Result<()> {
+pub async fn run_transfer(
+    pool: &SqlitePool,
+    command: TransferAdminCommand,
+    json: bool,
+) -> Result<()> {
     match command {
         TransferAdminCommand::Decide { id, decision } => {
             let status = match decision.as_str() {
@@ -1172,7 +1369,7 @@ pub async fn run_transfer(pool: &PgPool, command: TransferAdminCommand, json: bo
                 _ => bail!("decision must be accept or reject"),
             };
             sqlx::query("UPDATE file_transfers SET status = $2 WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .bind(status)
                 .execute(pool)
                 .await?;
@@ -1183,8 +1380,7 @@ pub async fn run_transfer(pool: &PgPool, command: TransferAdminCommand, json: bo
     Ok(())
 }
 
-pub async fn run_domain(pool: &PgPool, command: DomainAdminCommand, json: bool) -> Result<()> {
-    ensure_domains_table(pool).await?;
+pub async fn run_domain(pool: &SqlitePool, command: DomainAdminCommand, json: bool) -> Result<()> {
     match command {
         DomainAdminCommand::Add {
             org,
@@ -1193,26 +1389,28 @@ pub async fn run_domain(pool: &PgPool, command: DomainAdminCommand, json: bool) 
             tls_mode,
         } => {
             let org_id = resolve_org_id(pool, &org).await?;
-            let row: DomainSummary = sqlx::query_as(
-                "INSERT INTO organization_domains (organization_id, domain, edge_id, tls_mode, verified) \
-                 VALUES ($1, $2, $3, $4, false) \
+            let id = Uuid::now_v7().to_string();
+            let row: DomainRow = sqlx::query_as(
+                "INSERT INTO organization_domains (id, organization_id, domain, edge_id, tls_mode, verified) \
+                 VALUES ($1, $2, $3, $4, $5, 0) \
                  RETURNING id, organization_id, domain, edge_id, tls_mode, verified, \
-                           to_char(cert_valid_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS cert_valid_until, \
-                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+                           cert_valid_until, created_at",
             )
+            .bind(&id)
             .bind(&org_id)
             .bind(&domain)
-            .bind(edge)
+            .bind(edge.map(|e| e.to_string()))
             .bind(&tls_mode)
             .fetch_one(pool)
             .await?;
+            let row = row.into_summary()?;
             print_output(json, &row, || {
                 println!("added domain {} ({})", row.domain, row.id)
             })?;
         }
         DomainAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM organization_domains WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1222,7 +1420,7 @@ pub async fn run_domain(pool: &PgPool, command: DomainAdminCommand, json: bool) 
     Ok(())
 }
 
-pub async fn run_ca(pool: &PgPool, command: CaAdminCommand, json: bool) -> Result<()> {
+pub async fn run_ca(pool: &SqlitePool, command: CaAdminCommand, json: bool) -> Result<()> {
     match command {
         CaAdminCommand::Rotate { org } => {
             let org_id = resolve_org_id(pool, &org).await?;
@@ -1243,26 +1441,33 @@ pub async fn run_ca(pool: &PgPool, command: CaAdminCommand, json: bool) -> Resul
             let fingerprint = format!("sha256:{}", hex::encode(Sha256::digest(cert.der())));
             let encrypted_key = encrypt_pem_if_configured(&key.serialize_pem())?;
 
+            let now = now_rfc3339();
+            let not_after = offset_rfc3339(5 * 365 * 86_400);
+            let id = Uuid::now_v7();
+            let id_str = id.to_string();
+
             let mut tx = pool.begin().await?;
             sqlx::query(
-                "UPDATE organization_cas SET status = 'rotated', rotated_at = now() \
+                "UPDATE organization_cas SET status = 'rotated', rotated_at = $2 \
                  WHERE organization_id = $1 AND status = 'active'",
             )
             .bind(&org_id)
+            .bind(&now)
             .execute(&mut *tx)
             .await?;
 
-            let (id, not_after, created_at): (Uuid, String, String) = sqlx::query_as(
-                "INSERT INTO organization_cas (organization_id, status, certificate_pem, encrypted_private_key, fingerprint_sha256, not_before, not_after) \
-                 VALUES ($1, 'active', $2, $3, $4, now(), now() + interval '5 years') \
-                 RETURNING id, \
-                           to_char(not_after AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            let (created_at,): (String,) = sqlx::query_as(
+                "INSERT INTO organization_cas (id, organization_id, status, certificate_pem, encrypted_private_key, fingerprint_sha256, not_before, not_after) \
+                 VALUES ($1, $2, 'active', $3, $4, $5, $6, $7) \
+                 RETURNING created_at",
             )
+            .bind(&id_str)
             .bind(&org_id)
             .bind(&cert_pem)
             .bind(&encrypted_key)
             .bind(&fingerprint)
+            .bind(&now)
+            .bind(&not_after)
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1285,7 +1490,7 @@ pub async fn run_ca(pool: &PgPool, command: CaAdminCommand, json: bool) -> Resul
     Ok(())
 }
 
-pub async fn run_policy(pool: &PgPool, command: PolicyAdminCommand, json: bool) -> Result<()> {
+pub async fn run_policy(pool: &SqlitePool, command: PolicyAdminCommand, json: bool) -> Result<()> {
     match command {
         PolicyAdminCommand::Add {
             org,
@@ -1304,16 +1509,18 @@ pub async fn run_policy(pool: &PgPool, command: PolicyAdminCommand, json: bool) 
             } else {
                 "organization"
             };
-            let src_json = selector_to_json(&src, None);
-            let dst_json = selector_to_json(&dst, None);
-            let ports_json = ports_to_json(&ports);
-            let (id,): (Uuid,) = sqlx::query_as(
-                "INSERT INTO policies (organization_id, network_id, scope, slug, src_selector, dst_selector, action, ports, protocol, priority, enabled) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true) \
-                 RETURNING id",
+            let src_json = serde_json::to_string(&selector_to_json(&src, None))?;
+            let dst_json = serde_json::to_string(&selector_to_json(&dst, None))?;
+            let ports_json = serde_json::to_string(&ports_to_json(&ports))?;
+            let id = Uuid::now_v7();
+            let id_str = id.to_string();
+            sqlx::query(
+                "INSERT INTO policies (id, organization_id, network_id, scope, slug, src_selector, dst_selector, action, ports, protocol, priority, enabled) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1)",
             )
+            .bind(&id_str)
             .bind(&org_id)
-            .bind(network)
+            .bind(network.map(|n| n.to_string()))
             .bind(scope)
             .bind(&name)
             .bind(&src_json)
@@ -1322,7 +1529,7 @@ pub async fn run_policy(pool: &PgPool, command: PolicyAdminCommand, json: bool) 
             .bind(&ports_json)
             .bind(&protocol)
             .bind(priority)
-            .fetch_one(pool)
+            .execute(pool)
             .await?;
             let out = PolicyRuleSummary {
                 id,
@@ -1343,7 +1550,7 @@ pub async fn run_policy(pool: &PgPool, command: PolicyAdminCommand, json: bool) 
         }
         PolicyAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM policies WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1353,7 +1560,11 @@ pub async fn run_policy(pool: &PgPool, command: PolicyAdminCommand, json: bool) 
     Ok(())
 }
 
-pub async fn run_posture(pool: &PgPool, command: PostureAdminCommand, json: bool) -> Result<()> {
+pub async fn run_posture(
+    pool: &SqlitePool,
+    command: PostureAdminCommand,
+    json: bool,
+) -> Result<()> {
     match command {
         PostureAdminCommand::Add {
             org,
@@ -1364,23 +1575,25 @@ pub async fn run_posture(pool: &PgPool, command: PostureAdminCommand, json: bool
             remediation,
         } => {
             let org_id = resolve_org_id(pool, &org).await?;
-            let assertions = serde_json::json!({
+            let assertions = serde_json::to_string(&serde_json::json!({
                 "expression": expression,
                 "enforcement": enforcement,
                 "remediation": remediation,
                 "enabled": true,
-            });
-            let (id,): (Uuid,) = sqlx::query_as(
-                "INSERT INTO posture_definitions (organization_id, network_id, name, description, assertions) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 RETURNING id",
+            }))?;
+            let id = Uuid::now_v7();
+            let id_str = id.to_string();
+            sqlx::query(
+                "INSERT INTO posture_definitions (id, organization_id, network_id, name, description, assertions) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
+            .bind(&id_str)
             .bind(&org_id)
-            .bind(network)
+            .bind(network.map(|n| n.to_string()))
             .bind(&name)
             .bind(&remediation)
             .bind(&assertions)
-            .fetch_one(pool)
+            .execute(pool)
             .await?;
             let out = PostureDefinitionSummary {
                 id,
@@ -1398,7 +1611,7 @@ pub async fn run_posture(pool: &PgPool, command: PostureAdminCommand, json: bool
         }
         PostureAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM posture_definitions WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1418,16 +1631,30 @@ pub async fn run_posture(pool: &PgPool, command: PostureAdminCommand, json: bool
                     rows.into_iter().map(|(id,)| id).collect()
                 }
             };
+            let now = now_rfc3339();
             for org_id in &org_ids {
-                sqlx::query(
-                    "INSERT INTO posture_org_settings (organization_id, mode) \
-                     VALUES ($1, $2) \
-                     ON CONFLICT (organization_id) DO UPDATE SET mode = EXCLUDED.mode, updated_at = now()",
+                let updated = sqlx::query(
+                    "UPDATE posture_org_settings SET mode = $2, updated_at = $3 \
+                     WHERE organization_id = $1 AND network_id IS NULL",
                 )
                 .bind(org_id)
                 .bind(&mode)
+                .bind(&now)
                 .execute(pool)
                 .await?;
+                if updated.rows_affected() == 0 {
+                    let id = Uuid::now_v7().to_string();
+                    sqlx::query(
+                        "INSERT INTO posture_org_settings (id, organization_id, mode, updated_at) \
+                         VALUES ($1, $2, $3, $4)",
+                    )
+                    .bind(&id)
+                    .bind(org_id)
+                    .bind(&mode)
+                    .bind(&now)
+                    .execute(pool)
+                    .await?;
+                }
             }
             let out = serde_json::json!({ "mode": mode, "organizations": org_ids.len() });
             print_output(json, &out, || {
@@ -1438,7 +1665,7 @@ pub async fn run_posture(pool: &PgPool, command: PostureAdminCommand, json: bool
     Ok(())
 }
 
-pub async fn run_tag(pool: &PgPool, command: TagAdminCommand, json: bool) -> Result<()> {
+pub async fn run_tag(pool: &SqlitePool, command: TagAdminCommand, json: bool) -> Result<()> {
     match command {
         TagAdminCommand::Add {
             org,
@@ -1447,15 +1674,18 @@ pub async fn run_tag(pool: &PgPool, command: TagAdminCommand, json: bool) -> Res
             auto_approve,
         } => {
             let org_id = resolve_org_id(pool, &org).await?;
-            let meta = serde_json::json!({
+            let meta = serde_json::to_string(&serde_json::json!({
                 "description": description,
                 "auto_approve": auto_approve,
-            });
-            let (id, created_at): (Uuid, String) = sqlx::query_as(
-                "INSERT INTO tag_definitions (organization_id, name, owners) \
-                 VALUES ($1, $2, $3) \
-                 RETURNING id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            }))?;
+            let id = Uuid::now_v7();
+            let id_str = id.to_string();
+            let (created_at,): (String,) = sqlx::query_as(
+                "INSERT INTO tag_definitions (id, organization_id, name, owners) \
+                 VALUES ($1, $2, $3, $4) \
+                 RETURNING created_at",
             )
+            .bind(&id_str)
             .bind(&org_id)
             .bind(&name)
             .bind(&meta)
@@ -1475,7 +1705,7 @@ pub async fn run_tag(pool: &PgPool, command: TagAdminCommand, json: bool) -> Res
         }
         TagAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM tag_definitions WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1485,7 +1715,7 @@ pub async fn run_tag(pool: &PgPool, command: TagAdminCommand, json: bool) -> Res
     Ok(())
 }
 
-pub async fn run_group(pool: &PgPool, command: GroupAdminCommand, json: bool) -> Result<()> {
+pub async fn run_group(pool: &SqlitePool, command: GroupAdminCommand, json: bool) -> Result<()> {
     match command {
         GroupAdminCommand::Add {
             org,
@@ -1496,21 +1726,23 @@ pub async fn run_group(pool: &PgPool, command: GroupAdminCommand, json: bool) ->
         } => {
             let org_id = resolve_org_id(pool, &org).await?;
             let net_id = resolve_org_network(pool, &org_id, network).await?;
+            let id = Uuid::now_v7();
+            let id_str = id.to_string();
             let mut tx = pool.begin().await?;
-            let (id,): (Uuid,) = sqlx::query_as(
-                "INSERT INTO node_groups (network_id, name, ha_enabled) \
-                 VALUES ($1, $2, true) \
-                 RETURNING id",
+            sqlx::query(
+                "INSERT INTO node_groups (id, network_id, name, ha_enabled) \
+                 VALUES ($1, $2, $3, 1)",
             )
-            .bind(net_id)
+            .bind(&id_str)
+            .bind(net_id.to_string())
             .bind(&name)
-            .fetch_one(&mut *tx)
+            .execute(&mut *tx)
             .await?;
             for ep in &endpoints {
                 sqlx::query(
                     "INSERT INTO node_group_members (group_id, endpoint_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                 )
-                .bind(id)
+                .bind(&id_str)
                 .bind(ep)
                 .execute(&mut *tx)
                 .await?;
@@ -1529,7 +1761,7 @@ pub async fn run_group(pool: &PgPool, command: GroupAdminCommand, json: bool) ->
         }
         GroupAdminCommand::Delete { id } => {
             sqlx::query("DELETE FROM node_groups WHERE id = $1")
-                .bind(id)
+                .bind(id.to_string())
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "deleted": id });
@@ -1539,7 +1771,7 @@ pub async fn run_group(pool: &PgPool, command: GroupAdminCommand, json: bool) ->
     Ok(())
 }
 
-pub async fn run_user(pool: &PgPool, command: UserAdminCommand, json: bool) -> Result<()> {
+pub async fn run_user(pool: &SqlitePool, command: UserAdminCommand, json: bool) -> Result<()> {
     match command {
         UserAdminCommand::Invite {
             name,
@@ -1547,11 +1779,11 @@ pub async fn run_user(pool: &PgPool, command: UserAdminCommand, json: bool) -> R
             role,
             org,
         } => {
-            let id = format!("usr_{}", Uuid::new_v4().simple());
+            let id = format!("usr_{}", Uuid::now_v7().simple());
             let (created_at,): (String,) = sqlx::query_as(
                 r#"INSERT INTO "user" (id, name, email, email_verified, role)
-                   VALUES ($1, $2, $3, false, $4)
-                   RETURNING to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')"#,
+                   VALUES ($1, $2, $3, 0, $4)
+                   RETURNING created_at"#,
             )
             .bind(&id)
             .bind(&name)
@@ -1561,7 +1793,7 @@ pub async fn run_user(pool: &PgPool, command: UserAdminCommand, json: bool) -> R
             .await?;
             if let Some(org_ref) = org {
                 let org_id = resolve_org_id(pool, &org_ref).await?;
-                let member_id = format!("mem_{}", Uuid::new_v4().simple());
+                let member_id = format!("mem_{}", Uuid::now_v7().simple());
                 sqlx::query(
                     "INSERT INTO member (id, organization_id, user_id, role) \
                      VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -1587,12 +1819,13 @@ pub async fn run_user(pool: &PgPool, command: UserAdminCommand, json: bool) -> R
             })?;
         }
         UserAdminCommand::SetRole { user_id, role } => {
-            let res =
-                sqlx::query(r#"UPDATE "user" SET role = $2, updated_at = now() WHERE id = $1"#)
-                    .bind(&user_id)
-                    .bind(&role)
-                    .execute(pool)
-                    .await?;
+            let now = now_rfc3339();
+            let res = sqlx::query(r#"UPDATE "user" SET role = $2, updated_at = $3 WHERE id = $1"#)
+                .bind(&user_id)
+                .bind(&role)
+                .bind(&now)
+                .execute(pool)
+                .await?;
             if res.rows_affected() == 0 {
                 bail!("user not found: {user_id}");
             }
@@ -1618,7 +1851,7 @@ pub async fn run_user(pool: &PgPool, command: UserAdminCommand, json: bool) -> R
     Ok(())
 }
 
-pub async fn run_role(pool: &PgPool, command: RoleAdminCommand, json: bool) -> Result<()> {
+pub async fn run_role(pool: &SqlitePool, command: RoleAdminCommand, json: bool) -> Result<()> {
     match command {
         RoleAdminCommand::Add {
             org,
@@ -1627,7 +1860,7 @@ pub async fn run_role(pool: &PgPool, command: RoleAdminCommand, json: bool) -> R
             permissions,
         } => {
             let org_id = resolve_org_id(pool, &org).await?;
-            let id = format!("role_{}", Uuid::new_v4().simple());
+            let id = format!("role_{}", Uuid::now_v7().simple());
             let perm_json = serde_json::to_string(&permissions)?;
             sqlx::query(
                 "INSERT INTO organization_role (id, organization_id, role, permission, position) \
@@ -1663,7 +1896,7 @@ pub async fn run_role(pool: &PgPool, command: RoleAdminCommand, json: bool) -> R
     Ok(())
 }
 
-pub async fn run_api_key(pool: &PgPool, command: ApiKeyAdminCommand, json: bool) -> Result<()> {
+pub async fn run_api_key(pool: &SqlitePool, command: ApiKeyAdminCommand, json: bool) -> Result<()> {
     match command {
         ApiKeyAdminCommand::Create {
             org,
@@ -1672,25 +1905,28 @@ pub async fn run_api_key(pool: &PgPool, command: ApiKeyAdminCommand, json: bool)
             ttl_days,
         } => {
             let org_id = resolve_org_id(pool, &org).await?;
+            let id = Uuid::now_v7().to_string();
             let secret = generate_secret_token("wk");
             let prefix = secret.chars().take(12).collect::<String>();
             let hashed = hash_token(&secret);
-            let row: ApiKeySummary = sqlx::query_as(
-                "INSERT INTO api_keys (organization_id, name, secret_prefix, hashed_secret, scopes, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, now() + make_interval(days => $6)) \
+            let scopes_json = serde_json::to_string(&scopes)?;
+            let expires_at = offset_rfc3339(ttl_days.max(1) * 86_400);
+            let row: ApiKeyRow = sqlx::query_as(
+                "INSERT INTO api_keys (id, organization_id, name, secret_prefix, hashed_secret, scopes, expires_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
                  RETURNING id, organization_id, name, COALESCE(secret_prefix, '') AS prefix, scopes, \
-                           to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                           to_char(revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS revoked_at, \
-                           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
+                           expires_at, revoked_at, created_at",
             )
+            .bind(&id)
             .bind(&org_id)
             .bind(&name)
             .bind(&prefix)
             .bind(&hashed)
-            .bind(&scopes)
-            .bind(ttl_days.max(1) as i32)
+            .bind(&scopes_json)
+            .bind(&expires_at)
             .fetch_one(pool)
             .await?;
+            let row = row.into_summary()?;
             let out = serde_json::json!({
                 "api_key": row,
                 "secret": secret,
@@ -1702,8 +1938,10 @@ pub async fn run_api_key(pool: &PgPool, command: ApiKeyAdminCommand, json: bool)
             })?;
         }
         ApiKeyAdminCommand::Revoke { id } => {
-            sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE id = $1")
-                .bind(id)
+            let now = now_rfc3339();
+            sqlx::query("UPDATE api_keys SET revoked_at = $2 WHERE id = $1")
+                .bind(id.to_string())
+                .bind(&now)
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "revoked": id });
@@ -1715,8 +1953,8 @@ pub async fn run_api_key(pool: &PgPool, command: ApiKeyAdminCommand, json: bool)
 
 #[derive(sqlx::FromRow)]
 struct TunnelRuleRow {
-    id: Uuid,
-    tunnel_id: Uuid,
+    id: String,
+    tunnel_id: String,
     kind: String,
     path_pattern: Option<String>,
     external_port: Option<i32>,
@@ -1724,122 +1962,119 @@ struct TunnelRuleRow {
     priority: i32,
 }
 
-pub async fn list_tunnel_rules(pool: &PgPool) -> Result<Vec<TunnelRuleSummary>> {
+pub async fn list_tunnel_rules(pool: &SqlitePool) -> Result<Vec<TunnelRuleSummary>> {
     let rows: Vec<TunnelRuleRow> = sqlx::query_as(
         "SELECT id, tunnel_id, kind, path_pattern, external_port, target_port, priority \
          FROM tunnel_routing_rules ORDER BY priority ASC, created_at ASC",
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|r| {
             let match_pattern = r
                 .path_pattern
                 .or_else(|| r.external_port.map(|p| p.to_string()))
                 .unwrap_or_default();
-            TunnelRuleSummary {
-                id: r.id,
-                tunnel_id: r.tunnel_id,
+            Ok(TunnelRuleSummary {
+                id: parse_uuid(&r.id)?,
+                tunnel_id: parse_uuid(&r.tunnel_id)?,
                 kind: r.kind,
                 match_pattern,
                 target_port: r.target_port,
                 strip_prefix: false,
                 priority: r.priority,
                 enabled: true,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 #[derive(sqlx::FromRow)]
 struct ServeRow {
-    id: Uuid,
+    id: String,
     organization_id: String,
-    network_id: Uuid,
+    network_id: String,
     endpoint_id: String,
     local_port: i32,
     protocol: String,
     internal_hostname: String,
     access_mode: String,
-    allowed_tags: Vec<String>,
+    allowed_tags: String,
     status: String,
     active_sessions: i64,
     created_at: String,
 }
 
-pub async fn list_serves(pool: &PgPool) -> Result<Vec<ServeSummary>> {
+pub async fn list_serves(pool: &SqlitePool) -> Result<Vec<ServeSummary>> {
     let rows: Vec<ServeRow> = sqlx::query_as(
         "SELECT s.id, s.organization_id, s.network_id, s.endpoint_id, s.local_port, s.protocol, \
                 s.internal_hostname, s.access_mode, s.allowed_tags, s.status, \
-                (SELECT COUNT(*)::bigint FROM serve_sessions ss WHERE ss.serve_id = s.id) AS active_sessions, \
-                to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                (SELECT COUNT(*) FROM serve_sessions ss WHERE ss.serve_id = s.id) AS active_sessions, \
+                s.created_at \
          FROM serves s ORDER BY s.created_at DESC",
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| ServeSummary {
-            id: r.id,
-            organization_id: r.organization_id,
-            network_id: r.network_id,
-            endpoint_id: r.endpoint_id,
-            local_port: r.local_port,
-            protocol: r.protocol,
-            internal_hostname: r.internal_hostname,
-            access_mode: r.access_mode,
-            allowed_tags: r.allowed_tags,
-            status: if r.status == "stopped" {
-                "stopped".to_string()
-            } else {
-                "active".to_string()
-            },
-            active_sessions: r.active_sessions,
-            created_at: r.created_at,
+    rows.into_iter()
+        .map(|r| {
+            Ok(ServeSummary {
+                id: parse_uuid(&r.id)?,
+                organization_id: r.organization_id,
+                network_id: parse_uuid(&r.network_id)?,
+                endpoint_id: r.endpoint_id,
+                local_port: r.local_port,
+                protocol: r.protocol,
+                internal_hostname: r.internal_hostname,
+                access_mode: r.access_mode,
+                allowed_tags: serde_json::from_str(&r.allowed_tags).unwrap_or_default(),
+                status: if r.status == "stopped" {
+                    "stopped".to_string()
+                } else {
+                    "active".to_string()
+                },
+                active_sessions: r.active_sessions,
+                created_at: r.created_at,
+            })
         })
-        .collect())
+        .collect()
 }
 
-pub async fn list_subnet_routes(pool: &PgPool) -> Result<Vec<SubnetRouteSummary>> {
-    Ok(sqlx::query_as(
-        "SELECT id, network_id, endpoint_id, cidr::text AS cidr, COALESCE(description, '') AS description, enabled \
+pub async fn list_subnet_routes(pool: &SqlitePool) -> Result<Vec<SubnetRouteSummary>> {
+    let rows: Vec<SubnetRouteRow> = sqlx::query_as(
+        "SELECT id, network_id, endpoint_id, cidr, COALESCE(description, '') AS description, enabled \
          FROM subnet_routes ORDER BY created_at ASC",
     )
     .fetch_all(pool)
-    .await?)
+    .await?;
+    rows.into_iter().map(SubnetRouteRow::into_summary).collect()
 }
 
-pub async fn list_hostname_routes(pool: &PgPool) -> Result<Vec<HostnameRouteSummary>> {
-    Ok(sqlx::query_as(
-        "SELECT id, network_id, endpoint_id, hostname, COALESCE(host(target_ip), '') AS target_ip, enabled \
+pub async fn list_hostname_routes(pool: &SqlitePool) -> Result<Vec<HostnameRouteSummary>> {
+    let rows: Vec<HostnameRouteRow> = sqlx::query_as(
+        "SELECT id, network_id, endpoint_id, hostname, COALESCE(target_ip, '') AS target_ip, enabled \
          FROM hostname_routes ORDER BY created_at ASC",
     )
     .fetch_all(pool)
-    .await?)
+    .await?;
+    rows.into_iter()
+        .map(HostnameRouteRow::into_summary)
+        .collect()
 }
 
-pub async fn list_domains(pool: &PgPool) -> Result<Vec<DomainSummary>> {
-    let exists: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT to_regclass('public.organization_domains')::text")
-            .fetch_optional(pool)
-            .await?;
-    if exists.and_then(|(v,)| v).is_none() {
-        return Ok(Vec::new());
-    }
-    Ok(sqlx::query_as(
+pub async fn list_domains(pool: &SqlitePool) -> Result<Vec<DomainSummary>> {
+    let rows: Vec<DomainRow> = sqlx::query_as(
         "SELECT id, organization_id, domain, edge_id, tls_mode, verified, \
-                to_char(cert_valid_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS cert_valid_until, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                cert_valid_until, created_at \
          FROM organization_domains ORDER BY created_at ASC",
     )
     .fetch_all(pool)
-    .await?)
+    .await?;
+    rows.into_iter().map(DomainRow::into_summary).collect()
 }
 
 #[derive(sqlx::FromRow)]
 struct InternalCaRow {
-    id: Uuid,
+    id: String,
     organization_id: String,
     certificate_pem: String,
     fingerprint_sha256: String,
@@ -1849,25 +2084,24 @@ struct InternalCaRow {
     created_at: String,
 }
 
-pub async fn list_internal_cas(pool: &PgPool) -> Result<Vec<InternalCaSummary>> {
+pub async fn list_internal_cas(pool: &SqlitePool) -> Result<Vec<InternalCaSummary>> {
     let rows: Vec<InternalCaRow> = sqlx::query_as(
         "SELECT ca.id, ca.organization_id, ca.certificate_pem, ca.fingerprint_sha256, ca.status, \
-                to_char(ca.not_after AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS not_after, \
-                (SELECT COUNT(*)::bigint FROM internal_certificates ic WHERE ic.ca_id = ca.id) AS issued_certs, \
-                to_char(ca.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                ca.not_after, \
+                (SELECT COUNT(*) FROM internal_certificates ic WHERE ic.organization_id = ca.organization_id) AS issued_certs, \
+                ca.created_at \
          FROM organization_cas ca ORDER BY ca.created_at DESC",
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|r| {
             let common_name = extract_cn_from_pem_or_default(
                 &r.certificate_pem,
                 &format!("{} Internal CA", r.organization_id),
             );
-            InternalCaSummary {
-                id: r.id,
+            Ok(InternalCaSummary {
+                id: parse_uuid(&r.id)?,
                 organization_id: r.organization_id,
                 common_name,
                 fingerprint: r.fingerprint_sha256,
@@ -1875,39 +2109,38 @@ pub async fn list_internal_cas(pool: &PgPool) -> Result<Vec<InternalCaSummary>> 
                 not_after: r.not_after,
                 issued_certs: r.issued_certs,
                 created_at: r.created_at,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
-pub async fn list_ssh_sessions(pool: &PgPool) -> Result<Vec<SshSessionSummary>> {
-    Ok(sqlx::query_as(
+pub async fn list_ssh_sessions(pool: &SqlitePool) -> Result<Vec<SshSessionSummary>> {
+    let rows: Vec<SshSessionRow> = sqlx::query_as(
         "SELECT id, organization_id, src_endpoint_id AS source_endpoint_id, dst_endpoint_id AS target_endpoint_id, \
                 target_user, \
                 CASE status WHEN 'ended' THEN 'closed' WHEN 'killed' THEN 'terminated' ELSE status END AS status, \
-                recorded, \
-                to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS started_at, \
-                to_char(ended_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS ended_at \
+                recorded, started_at, ended_at \
          FROM ssh_sessions ORDER BY started_at DESC LIMIT 200",
     )
     .fetch_all(pool)
-    .await?)
+    .await?;
+    rows.into_iter().map(SshSessionRow::into_summary).collect()
 }
 
 #[derive(sqlx::FromRow)]
 struct SshPolicyRow {
-    id: Uuid,
+    id: String,
     organization_id: String,
-    network_id: Uuid,
-    src_selector: serde_json::Value,
-    dst_selector: serde_json::Value,
+    network_id: String,
+    src_selector: String,
+    dst_selector: String,
     action: String,
-    users: serde_json::Value,
+    users: String,
     record: bool,
     priority: i32,
 }
 
-pub async fn list_ssh_policies(pool: &PgPool) -> Result<Vec<SshPolicySummary>> {
+pub async fn list_ssh_policies(pool: &SqlitePool) -> Result<Vec<SshPolicySummary>> {
     let rows: Vec<SshPolicyRow> = sqlx::query_as(
         "SELECT sp.id, n.organization_id, sp.network_id, sp.src_selector, sp.dst_selector, \
                 sp.action, sp.users, sp.record, sp.priority \
@@ -1917,17 +2150,22 @@ pub async fn list_ssh_policies(pool: &PgPool) -> Result<Vec<SshPolicySummary>> {
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|r| {
-            let name = r
-                .src_selector
+            let id = parse_uuid(&r.id)?;
+            let network_id = parse_uuid(&r.network_id)?;
+            let src_val: serde_json::Value =
+                serde_json::from_str(&r.src_selector).unwrap_or_else(|_| serde_json::json!({}));
+            let dst_val: serde_json::Value =
+                serde_json::from_str(&r.dst_selector).unwrap_or_else(|_| serde_json::json!({}));
+            let users_val: serde_json::Value =
+                serde_json::from_str(&r.users).unwrap_or_else(|_| serde_json::json!([]));
+            let name = src_val
                 .get("name")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("ssh-{}", &r.id.to_string()[..8]));
-            let allowed_users = r
-                .users
+                .unwrap_or_else(|| format!("ssh-{}", &id.to_string()[..8]));
+            let allowed_users = users_val
                 .as_array()
                 .map(|arr| {
                     arr.iter()
@@ -1935,13 +2173,13 @@ pub async fn list_ssh_policies(pool: &PgPool) -> Result<Vec<SshPolicySummary>> {
                         .collect()
                 })
                 .unwrap_or_default();
-            SshPolicySummary {
-                id: r.id,
+            Ok(SshPolicySummary {
+                id,
                 organization_id: r.organization_id,
-                network_id: Some(r.network_id),
+                network_id: Some(network_id),
                 name,
-                src: normalize_selector_str(&r.src_selector),
-                dst: normalize_selector_str(&r.dst_selector),
+                src: normalize_selector_str(&src_val),
+                dst: normalize_selector_str(&dst_val),
                 allowed_users,
                 record_session: r.record,
                 action: if r.action == "deny" {
@@ -1950,34 +2188,35 @@ pub async fn list_ssh_policies(pool: &PgPool) -> Result<Vec<SshPolicySummary>> {
                     "allow".to_string()
                 },
                 priority: r.priority,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
-pub async fn list_transfers(pool: &PgPool) -> Result<Vec<TransferSummary>> {
-    Ok(sqlx::query_as(
+pub async fn list_transfers(pool: &SqlitePool) -> Result<Vec<TransferSummary>> {
+    let rows: Vec<TransferRow> = sqlx::query_as(
         "SELECT id, organization_id, sender_endpoint_id, COALESCE(receiver_endpoint_id, '') AS receiver_endpoint_id, \
                 file_name AS filename, size_bytes, \
                 CASE status WHEN 'offered' THEN 'pending' ELSE status END AS status, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                created_at \
          FROM file_transfers ORDER BY created_at DESC LIMIT 200",
     )
     .fetch_all(pool)
-    .await?)
+    .await?;
+    rows.into_iter().map(TransferRow::into_summary).collect()
 }
 
-pub async fn list_tags(pool: &PgPool) -> Result<Vec<TagDefinitionSummary>> {
-    let rows: Vec<(Uuid, String, String, serde_json::Value, String)> = sqlx::query_as(
-        "SELECT id, organization_id, name, owners, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+pub async fn list_tags(pool: &SqlitePool) -> Result<Vec<TagDefinitionSummary>> {
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, organization_id, name, owners, created_at \
          FROM tag_definitions ORDER BY name ASC",
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, organization_id, name, owners, created_at)| {
+    rows.into_iter()
+        .map(|(id_raw, organization_id, name, owners_raw, created_at)| {
+            let owners: serde_json::Value =
+                serde_json::from_str(&owners_raw).unwrap_or_else(|_| serde_json::json!({}));
             let description = owners
                 .get("description")
                 .and_then(|v| v.as_str())
@@ -1987,109 +2226,108 @@ pub async fn list_tags(pool: &PgPool) -> Result<Vec<TagDefinitionSummary>> {
                 .get("auto_approve")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            TagDefinitionSummary {
-                id,
+            Ok(TagDefinitionSummary {
+                id: parse_uuid(&id_raw)?,
                 organization_id,
                 name,
                 description,
                 auto_approve,
                 created_at,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
-pub async fn list_node_groups(pool: &PgPool) -> Result<Vec<NodeGroupSummary>> {
-    let groups: Vec<(Uuid, String, String)> = sqlx::query_as(
+pub async fn list_node_groups(pool: &SqlitePool) -> Result<Vec<NodeGroupSummary>> {
+    let groups: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT ng.id, n.organization_id, ng.name \
          FROM node_groups ng JOIN networks n ON n.id = ng.network_id \
          ORDER BY ng.name ASC",
     )
     .fetch_all(pool)
     .await?;
-    let members: Vec<(Uuid, String)> = sqlx::query_as(
+    let members: Vec<(String, String)> = sqlx::query_as(
         "SELECT group_id, endpoint_id FROM node_group_members ORDER BY priority ASC, joined_at ASC",
     )
     .fetch_all(pool)
     .await?;
-    let mut map: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
     for (gid, ep) in members {
         map.entry(gid).or_default().push(ep);
     }
-    Ok(groups
+    groups
         .into_iter()
-        .map(|(id, organization_id, name)| NodeGroupSummary {
-            id,
-            organization_id,
-            name,
-            description: String::new(),
-            endpoint_ids: map.remove(&id).unwrap_or_default(),
+        .map(|(id_raw, organization_id, name)| {
+            let endpoint_ids = map.remove(&id_raw).unwrap_or_default();
+            Ok(NodeGroupSummary {
+                id: parse_uuid(&id_raw)?,
+                organization_id,
+                name,
+                description: String::new(),
+                endpoint_ids,
+            })
         })
-        .collect())
+        .collect()
 }
 
 #[derive(sqlx::FromRow)]
 struct PostureDefinitionRow {
-    id: Uuid,
+    id: String,
     organization_id: String,
-    network_id: Option<Uuid>,
+    network_id: Option<String>,
     name: String,
     description: Option<String>,
-    assertions: serde_json::Value,
+    assertions: String,
 }
 
-pub async fn list_posture_definitions(pool: &PgPool) -> Result<Vec<PostureDefinitionSummary>> {
+pub async fn list_posture_definitions(pool: &SqlitePool) -> Result<Vec<PostureDefinitionSummary>> {
     let rows: Vec<PostureDefinitionRow> = sqlx::query_as(
         "SELECT id, organization_id, network_id, name, description, assertions \
          FROM posture_definitions ORDER BY created_at ASC",
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|r| {
-            let expression = r
-                .assertions
+            let assertions: serde_json::Value =
+                serde_json::from_str(&r.assertions).unwrap_or_else(|_| serde_json::json!({}));
+            let expression = assertions
                 .get("expression")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| r.assertions.to_string());
-            let enforcement = r
-                .assertions
+                .unwrap_or_else(|| assertions.to_string());
+            let enforcement = assertions
                 .get("enforcement")
                 .and_then(|v| v.as_str())
                 .unwrap_or("warn")
                 .to_string();
-            let remediation = r
-                .assertions
+            let remediation = assertions
                 .get("remediation")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .or(r.description)
                 .unwrap_or_default();
-            let enabled = r
-                .assertions
+            let enabled = assertions
                 .get("enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            PostureDefinitionSummary {
-                id: r.id,
+            Ok(PostureDefinitionSummary {
+                id: parse_uuid(&r.id)?,
                 organization_id: r.organization_id,
-                network_id: r.network_id,
+                network_id: parse_opt_uuid(r.network_id)?,
                 name: r.name,
                 expression,
                 enforcement,
                 remediation,
                 enabled,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
-pub async fn list_posture_evaluations(pool: &PgPool) -> Result<Vec<PostureEvaluationSummary>> {
+pub async fn list_posture_evaluations(pool: &SqlitePool) -> Result<Vec<PostureEvaluationSummary>> {
     let rows: Vec<(String, String, bool, Option<i32>, String)> = sqlx::query_as(
-        "SELECT pe.endpoint_id, pd.name, pe.passed, pe.score, \
-                to_char(pe.evaluated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+        "SELECT pe.endpoint_id, pd.name, pe.passed, pe.score, pe.evaluated_at \
          FROM posture_evaluations pe \
          JOIN posture_definitions pd ON pd.id = pe.posture_definition_id \
          ORDER BY pe.evaluated_at DESC",
@@ -2122,21 +2360,21 @@ pub async fn list_posture_evaluations(pool: &PgPool) -> Result<Vec<PostureEvalua
     Ok(by_ep.into_values().collect())
 }
 
-pub async fn list_users(pool: &PgPool) -> Result<Vec<UserSummary>> {
+pub async fn list_users(pool: &SqlitePool) -> Result<Vec<UserSummary>> {
     Ok(sqlx::query_as(
         r#"SELECT id, name, email, COALESCE(role, 'member') AS role,
-                  CASE WHEN COALESCE(banned, false) THEN 'banned'
-                       WHEN email_verified THEN 'active'
+                  CASE WHEN COALESCE(banned, 0) != 0 THEN 'banned'
+                       WHEN email_verified != 0 THEN 'active'
                        ELSE 'invited' END AS status,
-                  to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_active_at,
-                  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
+                  updated_at AS last_active_at,
+                  created_at
            FROM "user" ORDER BY created_at ASC"#,
     )
     .fetch_all(pool)
     .await?)
 }
 
-pub async fn list_roles(pool: &PgPool) -> Result<Vec<RoleSummary>> {
+pub async fn list_roles(pool: &SqlitePool) -> Result<Vec<RoleSummary>> {
     let rows: Vec<(String, String, String, i32, String)> = sqlx::query_as(
         "SELECT id, organization_id, role, position, permission \
          FROM organization_role ORDER BY position ASC, role ASC",
@@ -2163,28 +2401,27 @@ pub async fn list_roles(pool: &PgPool) -> Result<Vec<RoleSummary>> {
         .collect())
 }
 
-pub async fn list_api_keys(pool: &PgPool) -> Result<Vec<ApiKeySummary>> {
-    Ok(sqlx::query_as(
+pub async fn list_api_keys(pool: &SqlitePool) -> Result<Vec<ApiKeySummary>> {
+    let rows: Vec<ApiKeyRow> = sqlx::query_as(
         "SELECT id, organization_id, name, COALESCE(secret_prefix, '') AS prefix, scopes, \
-                to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at, \
-                to_char(revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS revoked_at, \
-                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at \
+                expires_at, revoked_at, created_at \
          FROM api_keys ORDER BY created_at DESC",
     )
     .fetch_all(pool)
-    .await?)
+    .await?;
+    rows.into_iter().map(ApiKeyRow::into_summary).collect()
 }
 
-pub async fn list_audit_logs(pool: &PgPool) -> Result<Vec<AuditLogSummary>> {
+pub async fn list_audit_logs(pool: &SqlitePool) -> Result<Vec<AuditLogSummary>> {
     Ok(sqlx::query_as(
-        "SELECT sequence_number AS sequence, \
-                to_char(time AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS time, \
-                COALESCE(actor_name, actor_email, actor_id) AS actor, \
-                COALESCE(target_type || '.' || activity_id::text, 'audit') AS action, \
-                COALESCE(target_name, target_id) AS resource, \
-                CASE WHEN status_id = 1 THEN 'ok' WHEN status_id = 2 THEN 'denied' ELSE 'error' END AS outcome, \
-                message AS detail \
-         FROM audit_events ORDER BY sequence_number DESC LIMIT 200",
+        r#"SELECT sequence_number AS sequence,
+                  "time" AS time,
+                  COALESCE(actor_name, actor_email, actor_id) AS actor,
+                  COALESCE(target_type || '.' || CAST(activity_id AS TEXT), 'audit') AS action,
+                  COALESCE(target_name, target_id) AS resource,
+                  CASE WHEN status_id = 1 THEN 'ok' WHEN status_id = 2 THEN 'denied' ELSE 'error' END AS outcome,
+                  message AS detail
+           FROM audit_events ORDER BY sequence_number DESC LIMIT 200"#,
     )
     .fetch_all(pool)
     .await?)
@@ -2192,20 +2429,20 @@ pub async fn list_audit_logs(pool: &PgPool) -> Result<Vec<AuditLogSummary>> {
 
 #[derive(sqlx::FromRow)]
 struct PolicyRow {
-    id: Uuid,
+    id: String,
     organization_id: String,
-    network_id: Option<Uuid>,
+    network_id: Option<String>,
     slug: Option<String>,
     action: String,
-    src_selector: serde_json::Value,
-    dst_selector: serde_json::Value,
+    src_selector: String,
+    dst_selector: String,
     protocol: Option<String>,
-    ports: serde_json::Value,
+    ports: String,
     priority: i32,
     enabled: bool,
 }
 
-pub async fn list_policies(pool: &PgPool) -> Result<Vec<PolicyRuleSummary>> {
+pub async fn list_policies(pool: &SqlitePool) -> Result<Vec<PolicyRuleSummary>> {
     let rows: Vec<PolicyRow> = sqlx::query_as(
         "SELECT id, organization_id, network_id, slug, action, src_selector, dst_selector, \
                 protocol, ports, priority, enabled \
@@ -2213,27 +2450,35 @@ pub async fn list_policies(pool: &PgPool) -> Result<Vec<PolicyRuleSummary>> {
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| PolicyRuleSummary {
-            id: r.id,
-            organization_id: r.organization_id,
-            network_id: r.network_id,
-            name: r
-                .slug
-                .unwrap_or_else(|| format!("rule-{}", &r.id.to_string()[..8])),
-            action: r.action,
-            src: normalize_selector_str(&r.src_selector),
-            dst: normalize_selector_str(&r.dst_selector),
-            protocol: r.protocol.unwrap_or_else(|| "any".to_string()),
-            ports: ports_from_json(&r.ports),
-            priority: r.priority,
-            enabled: r.enabled,
+    rows.into_iter()
+        .map(|r| {
+            let id = parse_uuid(&r.id)?;
+            let src_val: serde_json::Value =
+                serde_json::from_str(&r.src_selector).unwrap_or_else(|_| serde_json::json!({}));
+            let dst_val: serde_json::Value =
+                serde_json::from_str(&r.dst_selector).unwrap_or_else(|_| serde_json::json!({}));
+            let ports_val: serde_json::Value =
+                serde_json::from_str(&r.ports).unwrap_or_else(|_| serde_json::json!([]));
+            Ok(PolicyRuleSummary {
+                id,
+                organization_id: r.organization_id,
+                network_id: parse_opt_uuid(r.network_id)?,
+                name: r
+                    .slug
+                    .unwrap_or_else(|| format!("rule-{}", &id.to_string()[..8])),
+                action: r.action,
+                src: normalize_selector_str(&src_val),
+                dst: normalize_selector_str(&dst_val),
+                protocol: r.protocol.unwrap_or_else(|| "any".to_string()),
+                ports: ports_from_json(&ports_val),
+                priority: r.priority,
+                enabled: r.enabled,
+            })
         })
-        .collect())
+        .collect()
 }
 
-pub async fn query_ops_summary(pool: &PgPool) -> Result<OpsSnapshotSummary> {
+pub async fn query_ops_summary(pool: &SqlitePool) -> Result<OpsSnapshotSummary> {
     let mode_row: Option<(String,)> =
         sqlx::query_as("SELECT mode FROM posture_org_settings ORDER BY updated_at DESC LIMIT 1")
             .fetch_optional(pool)
@@ -2242,12 +2487,13 @@ pub async fn query_ops_summary(pool: &PgPool) -> Result<OpsSnapshotSummary> {
         .map(|(m,)| m)
         .unwrap_or_else(|| "monitor".to_string());
 
-    let mig_exists: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT to_regclass('public._warp_migrations')::text")
-            .fetch_optional(pool)
-            .await?;
-    let migrations_applied = if mig_exists.and_then(|(v,)| v).is_some() {
-        let (cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM _warp_migrations")
+    let mig_exists: Option<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_warp_migrations'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let migrations_applied = if mig_exists.is_some() {
+        let (cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _warp_migrations")
             .fetch_one(pool)
             .await?;
         cnt as usize
@@ -2255,7 +2501,7 @@ pub async fn query_ops_summary(pool: &PgPool) -> Result<OpsSnapshotSummary> {
         0
     };
 
-    let (audit_count,): (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM audit_events")
+    let (audit_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_events")
         .fetch_one(pool)
         .await?;
 

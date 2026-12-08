@@ -52,10 +52,11 @@ pub async fn upload_ssh_recording_handler(
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid sessionId"),
     };
 
-    let session: Option<(String, Uuid, Uuid)> = match sqlx::query_as(
+    let session_id_str = session_id.to_string();
+    let session: Option<(String, String, String)> = match sqlx::query_as(
         "SELECT organization_id, network_id, id FROM ssh_sessions WHERE id = $1",
     )
-    .bind(session_id)
+    .bind(&session_id_str)
     .fetch_optional(&state.pool)
     .await
     {
@@ -72,7 +73,7 @@ pub async fn upload_ssh_recording_handler(
          WHERE endpoint_id = $1 AND network_id = $2 AND status = 'active'",
     )
     .bind(&auth.endpoint_id)
-    .bind(network_id)
+    .bind(&network_id)
     .fetch_optional(&state.pool)
     .await
     {
@@ -84,11 +85,12 @@ pub async fn upload_ssh_recording_handler(
     }
 
     let byte_size = body.cast_text.len() as i32;
-    let id: Uuid = match sqlx::query_scalar(
+    let new_id = Uuid::new_v4().to_string();
+    let id: String = match sqlx::query_scalar(
         "INSERT INTO ssh_recordings \
-           (session_id, organization_id, network_id, recorder_endpoint_id, \
+           (id, session_id, organization_id, network_id, recorder_endpoint_id, \
             cast_text, content_sha256, byte_size) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (session_id) DO UPDATE SET \
            recorder_endpoint_id = EXCLUDED.recorder_endpoint_id, \
            cast_text = EXCLUDED.cast_text, \
@@ -96,9 +98,10 @@ pub async fn upload_ssh_recording_handler(
            byte_size = EXCLUDED.byte_size \
          RETURNING id",
     )
-    .bind(session_id)
+    .bind(&new_id)
+    .bind(&session_id_str)
     .bind(&org_id)
-    .bind(network_id)
+    .bind(&network_id)
     .bind(&auth.endpoint_id)
     .bind(&body.cast_text)
     .bind(&body.content_sha256)
@@ -110,8 +113,8 @@ pub async fn upload_ssh_recording_handler(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
     };
 
-    let _ = sqlx::query("UPDATE ssh_sessions SET recorded = true WHERE id = $1")
-        .bind(session_id)
+    let _ = sqlx::query("UPDATE ssh_sessions SET recorded = 1 WHERE id = $1")
+        .bind(&session_id_str)
         .execute(&state.pool)
         .await;
 
@@ -119,8 +122,8 @@ pub async fn upload_ssh_recording_handler(
         StatusCode::OK,
         Json(json!({
             "ok": true,
-            "id": id.to_string(),
-            "sessionId": session_id.to_string(),
+            "id": id,
+            "sessionId": session_id_str,
         })),
     )
         .into_response()
@@ -140,8 +143,8 @@ fn default_limit() -> i64 {
 
 #[derive(Debug, sqlx::FromRow)]
 struct SessionDbRow {
-    id: Uuid,
-    network_id: Uuid,
+    id: String,
+    network_id: String,
     src_endpoint_id: String,
     dst_endpoint_id: String,
     src_hostname: Option<String>,
@@ -149,8 +152,8 @@ struct SessionDbRow {
     target_user: String,
     status: String,
     recorded: bool,
-    started_at_micros: i64,
-    ended_at_micros: Option<i64>,
+    started_at: String,
+    ended_at: Option<String>,
     duration_ms: Option<i32>,
 }
 
@@ -188,9 +191,7 @@ pub async fn list_ssh_sessions_handler(
         match sqlx::query_as(
             "SELECT s.id, s.network_id, s.src_endpoint_id, s.dst_endpoint_id, \
                     s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
-                    (extract(epoch FROM s.started_at) * 1000000)::bigint AS started_at_micros, \
-                    (extract(epoch FROM s.ended_at) * 1000000)::bigint AS ended_at_micros, \
-                    s.duration_ms \
+                    s.started_at, s.ended_at, s.duration_ms \
              FROM ssh_sessions s \
              JOIN network_memberships nm ON nm.network_id = s.network_id \
                AND nm.endpoint_id = $1 AND nm.status = 'active' \
@@ -210,9 +211,7 @@ pub async fn list_ssh_sessions_handler(
         match sqlx::query_as(
             "SELECT s.id, s.network_id, s.src_endpoint_id, s.dst_endpoint_id, \
                     s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
-                    (extract(epoch FROM s.started_at) * 1000000)::bigint AS started_at_micros, \
-                    (extract(epoch FROM s.ended_at) * 1000000)::bigint AS ended_at_micros, \
-                    s.duration_ms \
+                    s.started_at, s.ended_at, s.duration_ms \
              FROM ssh_sessions s \
              JOIN network_memberships nm ON nm.network_id = s.network_id \
                AND nm.endpoint_id = $1 AND nm.status = 'active' \
@@ -230,10 +229,10 @@ pub async fn list_ssh_sessions_handler(
 
     let rows = rows
         .into_iter()
-        .map(|row| {
-            Ok::<_, jiff::Error>(SessionRow {
-                id: row.id,
-                network_id: row.network_id,
+        .map(|row| -> anyhow::Result<SessionRow> {
+            Ok(SessionRow {
+                id: Uuid::parse_str(&row.id)?,
+                network_id: Uuid::parse_str(&row.network_id)?,
                 src_endpoint_id: row.src_endpoint_id,
                 dst_endpoint_id: row.dst_endpoint_id,
                 src_hostname: row.src_hostname,
@@ -241,10 +240,11 @@ pub async fn list_ssh_sessions_handler(
                 target_user: row.target_user,
                 status: row.status,
                 recorded: row.recorded,
-                started_at: jiff::Timestamp::from_microsecond(row.started_at_micros)?,
+                started_at: row.started_at.parse::<jiff::Timestamp>()?,
                 ended_at: row
-                    .ended_at_micros
-                    .map(jiff::Timestamp::from_microsecond)
+                    .ended_at
+                    .as_deref()
+                    .map(str::parse::<jiff::Timestamp>)
                     .transpose()?,
                 duration_ms: row.duration_ms,
             })
@@ -252,20 +252,20 @@ pub async fn list_ssh_sessions_handler(
         .collect::<Result<Vec<_>, _>>();
     match rows {
         Ok(rows) => (StatusCode::OK, Json(json!({ "sessions": rows }))).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db time: {e}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db row: {e}")),
     }
 }
 
 #[derive(Debug, sqlx::FromRow)]
 struct RecordingDbRow {
-    id: Uuid,
-    session_id: Uuid,
-    network_id: Uuid,
+    id: String,
+    session_id: String,
+    network_id: String,
     recorder_endpoint_id: String,
     content_sha256: String,
     byte_size: i32,
     duration_ms: Option<i32>,
-    created_at_micros: i64,
+    created_at: String,
     src_hostname: Option<String>,
     dst_hostname: Option<String>,
     target_user: String,
@@ -301,8 +301,7 @@ pub async fn list_ssh_recordings_handler(
     let limit = query.limit.clamp(1, 200);
     let rows: Vec<RecordingDbRow> = match sqlx::query_as(
         "SELECT r.id, r.session_id, r.network_id, r.recorder_endpoint_id, \
-                r.content_sha256, r.byte_size, r.duration_ms, \
-                (extract(epoch FROM r.created_at) * 1000000)::bigint AS created_at_micros, \
+                r.content_sha256, r.byte_size, r.duration_ms, r.created_at, \
                 s.src_hostname, s.dst_hostname, s.target_user \
          FROM ssh_recordings r \
          JOIN ssh_sessions s ON s.id = r.session_id \
@@ -321,16 +320,16 @@ pub async fn list_ssh_recordings_handler(
 
     let rows = rows
         .into_iter()
-        .map(|row| {
-            Ok::<_, jiff::Error>(RecordingRow {
-                id: row.id,
-                session_id: row.session_id,
-                network_id: row.network_id,
+        .map(|row| -> anyhow::Result<RecordingRow> {
+            Ok(RecordingRow {
+                id: Uuid::parse_str(&row.id)?,
+                session_id: Uuid::parse_str(&row.session_id)?,
+                network_id: Uuid::parse_str(&row.network_id)?,
                 recorder_endpoint_id: row.recorder_endpoint_id,
                 content_sha256: row.content_sha256,
                 byte_size: row.byte_size,
                 duration_ms: row.duration_ms,
-                created_at: jiff::Timestamp::from_microsecond(row.created_at_micros)?,
+                created_at: row.created_at.parse::<jiff::Timestamp>()?,
                 src_hostname: row.src_hostname,
                 dst_hostname: row.dst_hostname,
                 target_user: row.target_user,
@@ -339,7 +338,7 @@ pub async fn list_ssh_recordings_handler(
         .collect::<Result<Vec<_>, _>>();
     match rows {
         Ok(rows) => (StatusCode::OK, Json(json!({ "recordings": rows }))).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db time: {e}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db row: {e}")),
     }
 }
 
@@ -348,7 +347,7 @@ pub async fn list_ssh_recordings_handler(
 struct CastRow {
     cast_text: String,
     content_sha256: String,
-    session_id: Uuid,
+    session_id: String,
 }
 
 pub async fn get_ssh_recording_cast_handler(
@@ -376,7 +375,7 @@ pub async fn get_ssh_recording_cast_handler(
          ORDER BY r.created_at DESC LIMIT 1",
     )
     .bind(&auth.endpoint_id)
-    .bind(sid)
+    .bind(sid.to_string())
     .fetch_optional(&state.pool)
     .await
     {
@@ -390,7 +389,7 @@ pub async fn get_ssh_recording_cast_handler(
     (
         StatusCode::OK,
         Json(json!({
-            "sessionId": row.session_id.to_string(),
+            "sessionId": row.session_id,
             "contentSha256": row.content_sha256,
             "castText": row.cast_text,
         })),

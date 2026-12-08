@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 
 fn enrich_metadata(
     hostname: &str,
@@ -45,7 +45,7 @@ pub fn initial_enroll_metadata(
 }
 
 pub async fn merge_device_metadata(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: &str,
     hostname: &str,
     agent_version: &str,
@@ -53,10 +53,11 @@ pub async fn merge_device_metadata(
     metadata: serde_json::Value,
 ) -> anyhow::Result<()> {
     let enriched = enrich_metadata(hostname, agent_version, os, metadata);
+    let enriched_json = serde_json::to_string(&enriched)?;
 
     sqlx::query(crate::server::control::device_expiry_sql::SLIDE_ON_METADATA)
         .bind(endpoint_id)
-        .bind(enriched)
+        .bind(&enriched_json)
         .execute(pool)
         .await?;
 

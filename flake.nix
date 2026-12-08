@@ -43,7 +43,7 @@
               clippy
               rust-analyzer
               pkg-config
-              postgresql
+              sqlite
               jq
             ];
           };

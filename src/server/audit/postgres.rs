@@ -1,22 +1,21 @@
 use async_trait::async_trait;
-use sqlx::PgPool;
-use uuid::Uuid;
+use sqlx::SqlitePool;
 
 use crate::server::audit::chain::{GENESIS_HASH, chain_events};
 use crate::server::audit::event::AuditEvent;
 use crate::server::audit::sink::AuditSink;
 
 pub struct PostgresPgSink {
-    pool: PgPool,
+    pool: SqlitePool,
     hmac_key: Vec<u8>,
 }
 
 impl PostgresPgSink {
-    pub fn new(pool: PgPool, hmac_key: Vec<u8>) -> Self {
+    pub fn new(pool: SqlitePool, hmac_key: Vec<u8>) -> Self {
         Self { pool, hmac_key }
     }
 
-    /// Chain + insert a batch for a single organization under an advisory lock.
+    /// Chain + insert a batch for a single organization in a write transaction.
     pub async fn flush_org_batch(
         &self,
         org_id: &str,
@@ -27,12 +26,6 @@ impl PostgresPgSink {
         }
 
         let mut tx = self.pool.begin().await?;
-
-        let lock_key = format!("warp:audit:{org_id}");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-            .bind(&lock_key)
-            .execute(&mut *tx)
-            .await?;
 
         let last: Option<(i64, String)> = sqlx::query_as(
             "SELECT sequence_number, entry_hash FROM audit_events \
@@ -47,15 +40,15 @@ impl PostgresPgSink {
         chain_events(&self.hmac_key, events, start_seq, &start_prev);
 
         for event in events.iter() {
-            let network_id: Option<Uuid> = event
-                .network_id
-                .as_deref()
-                .and_then(|s| Uuid::parse_str(s).ok());
-
             let (diff_before, diff_after) = match &event.diff {
-                Some(d) => (Some(&d.before), Some(&d.after)),
+                Some(d) => (
+                    Some(serde_json::to_string(&d.before)?),
+                    Some(serde_json::to_string(&d.after)?),
+                ),
                 None => (None, None),
             };
+            let metadata_json = serde_json::to_string(&event.metadata)?;
+            let time_str = event.time.to_string();
 
             sqlx::query(
                 "INSERT INTO audit_events (
@@ -69,8 +62,8 @@ impl PostgresPgSink {
                 ) VALUES (
                     $1, $2,
                     $3, $4, $5, $6,
-                    $7, $8, to_timestamp($9::double precision / 1000000.0), $10,
-                    $11, $12, $13, $14, $15::inet, $16,
+                    $7, $8, $9, $10,
+                    $11, $12, $13, $14, $15, $16,
                     $17, $18, $19,
                     $20, $21, $22, $23, $24, $25,
                     $26, $27, $28
@@ -78,13 +71,13 @@ impl PostgresPgSink {
             )
             .bind(&event.organization_id)
             .bind(event.sequence_number.unwrap_or(0))
-            .bind(event.category_uid as i16)
-            .bind(event.class_uid as i16)
-            .bind(event.activity_id as i16)
-            .bind(event.type_uid as i32)
-            .bind(event.severity_id as i16)
-            .bind(event.status_id as i16)
-            .bind(event.time.as_microsecond())
+            .bind(event.category_uid as i64)
+            .bind(event.class_uid as i64)
+            .bind(event.activity_id as i64)
+            .bind(event.type_uid as i64)
+            .bind(event.severity_id as i64)
+            .bind(event.status_id as i64)
+            .bind(&time_str)
             .bind(&event.message)
             .bind(&event.actor.actor_type)
             .bind(&event.actor.actor_id)
@@ -95,15 +88,15 @@ impl PostgresPgSink {
             .bind(&event.target.target_type)
             .bind(&event.target.target_id)
             .bind(&event.target.display_name)
-            .bind(network_id)
+            .bind(&event.network_id)
             .bind(&event.group_id)
             .bind(diff_before)
             .bind(diff_after)
-            .bind(&event.metadata)
+            .bind(&metadata_json)
             .bind(&event.trace_id)
             .bind(event.prev_entry_hash.as_deref().unwrap_or(""))
             .bind(event.entry_hash.as_deref().unwrap_or(""))
-            .bind(event.hmac_schema_version as i16)
+            .bind(event.hmac_schema_version as i64)
             .execute(&mut *tx)
             .await?;
         }
@@ -116,14 +109,13 @@ impl PostgresPgSink {
 #[async_trait]
 impl AuditSink for PostgresPgSink {
     fn name(&self) -> &str {
-        "postgres"
+        "sqlite"
     }
 
     async fn write_batch(&self, events: &mut [AuditEvent]) -> anyhow::Result<()> {
         if events.is_empty() {
             return Ok(());
         }
-        // Caller must pass a single-org batch (worker groups first).
         let org_id = events[0].organization_id.clone();
         self.flush_org_batch(&org_id, events).await
     }

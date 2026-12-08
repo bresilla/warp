@@ -1,7 +1,7 @@
-//! Verify the per-org HMAC hash chain against Postgres.
+//! Verify the per-org HMAC hash chain against SQLite.
 
 use jiff::Timestamp;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, SqlitePool};
 
 use crate::server::audit::chain::{GENESIS_HASH, canonical_v1, compute_entry_hash};
 use crate::server::audit::event::{Actor, AuditEvent, Target};
@@ -21,38 +21,37 @@ pub struct VerifyReport {
 #[derive(FromRow)]
 struct AuditVerifyRow {
     sequence_number: i64,
-    category_uid: i16,
-    class_uid: i16,
-    activity_id: i16,
-    type_uid: i32,
-    severity_id: i16,
-    status_id: i16,
-    time_micros: i64,
+    category_uid: i64,
+    class_uid: i64,
+    activity_id: i64,
+    type_uid: i64,
+    severity_id: i64,
+    status_id: i64,
+    time: String,
     message: String,
     actor_type: String,
     actor_id: String,
     actor_ip: Option<String>,
     target_type: String,
     target_id: String,
-    network_id: Option<uuid::Uuid>,
+    network_id: Option<String>,
     group_id: Option<String>,
-    metadata: serde_json::Value,
+    metadata: String,
     trace_id: Option<String>,
     prev_entry_hash: String,
     entry_hash: String,
-    hmac_schema_version: i16,
+    hmac_schema_version: i64,
 }
 
 pub async fn verify_org_chain(
-    pool: &PgPool,
+    pool: &SqlitePool,
     hmac_key: &[u8],
     organization_id: &str,
 ) -> anyhow::Result<VerifyReport> {
     let rows: Vec<AuditVerifyRow> = sqlx::query_as(
         "SELECT sequence_number, category_uid, class_uid, activity_id, type_uid,
-                severity_id, status_id,
-                (extract(epoch FROM time) * 1000000)::bigint AS time_micros, message,
-                actor_type, actor_id, host(actor_ip) AS actor_ip,
+                severity_id, status_id, time, message,
+                actor_type, actor_id, actor_ip,
                 target_type, target_id, network_id, group_id, metadata, trace_id,
                 prev_entry_hash, entry_hash, hmac_schema_version
          FROM audit_events
@@ -95,7 +94,9 @@ pub async fn verify_org_chain(
             break;
         }
 
-        let time = Timestamp::from_microsecond(row.time_micros)?;
+        let time: Timestamp = row.time.parse()?;
+        let metadata: serde_json::Value =
+            serde_json::from_str(&row.metadata).unwrap_or_else(|_| serde_json::json!({}));
         let event = AuditEvent {
             category_uid: row.category_uid as u16,
             class_uid: row.class_uid as u16,
@@ -119,10 +120,10 @@ pub async fn verify_org_chain(
                 display_name: None,
             },
             organization_id: organization_id.to_string(),
-            network_id: row.network_id.map(|u| u.to_string()),
+            network_id: row.network_id.clone(),
             group_id: row.group_id.clone(),
             diff: None,
-            metadata: row.metadata.clone(),
+            metadata,
             trace_id: row.trace_id.clone(),
             sequence_number: Some(seq),
             prev_entry_hash: Some(row.prev_entry_hash.clone()),

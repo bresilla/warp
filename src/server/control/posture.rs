@@ -12,9 +12,10 @@ use crate::server::posture::{
 };
 use dashmap::DashMap;
 use jiff::Timestamp;
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use crate::server::control::db;
 use crate::server::control::state::AppState;
 use crate::server::control::ws_hub::WsHub;
 
@@ -31,6 +32,16 @@ pub fn grace_map() -> PostureGraceMap {
 }
 
 #[derive(sqlx::FromRow)]
+struct OrgPostureSettingsDbRow {
+    mode: String,
+    grace_period_minutes: i32,
+    recheck_on_fail_seconds: i32,
+    notify_user: bool,
+    notify_admin: bool,
+    auto_reauthorize: bool,
+    default_src_posture: String,
+}
+
 pub(crate) struct OrgPostureSettingsRow {
     pub mode: String,
     pub grace_period_minutes: i32,
@@ -38,14 +49,20 @@ pub(crate) struct OrgPostureSettingsRow {
     pub notify_user: bool,
     pub notify_admin: bool,
     pub auto_reauthorize: bool,
-    pub default_src_posture: sqlx::types::Json<Vec<String>>,
+    pub default_src_posture: Vec<String>,
 }
 
 #[derive(sqlx::FromRow)]
+struct PostureDefinitionDbRow {
+    name: String,
+    assertions: String,
+    id: String,
+}
+
 struct PostureDefinitionRow {
     name: String,
-    assertions: sqlx::types::Json<Vec<String>>,
-    id: uuid::Uuid,
+    assertions: Vec<String>,
+    id: Uuid,
 }
 
 pub async fn handle_posture_report(
@@ -75,42 +92,49 @@ pub async fn handle_posture_report(
         .await?;
     }
 
+    let collected_at_str = collected_at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     for (attr_key, value) in &attributes {
         let (namespace, key) = split_attribute_key(attr_key);
+        let attr_id = Uuid::new_v4().to_string();
+        let value_json = serde_json::to_string(value)?;
         sqlx::query(
             "INSERT INTO posture_attributes \
                (id, endpoint_id, organization_id, namespace, key, value, collected_at, source) \
-             VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, \
-                     to_timestamp($6::double precision / 1000000.0), 'agent') \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'agent') \
              ON CONFLICT (endpoint_id, namespace, key) DO UPDATE SET \
                value = EXCLUDED.value, \
                collected_at = EXCLUDED.collected_at, \
                source = EXCLUDED.source",
         )
+        .bind(&attr_id)
         .bind(endpoint_id)
         .bind(&organization_id)
         .bind(namespace)
         .bind(key)
-        .bind(value)
-        .bind(collected_at.as_microsecond())
+        .bind(&value_json)
+        .bind(&collected_at_str)
         .execute(&state.pool)
         .await?;
     }
 
     if let Some(public_ip) = load_public_ip(&state.pool, endpoint_id).await? {
-        let ip_value = serde_json::json!(public_ip);
+        let attr_id = Uuid::new_v4().to_string();
+        let ip_value = serde_json::to_string(&serde_json::json!(public_ip))?;
+        let now = db::now_rfc3339();
         sqlx::query(
             "INSERT INTO posture_attributes \
                (id, endpoint_id, organization_id, namespace, key, value, collected_at, source) \
-             VALUES (gen_random_uuid(), $1, $2, 'ip', 'address', $3, now(), 'control') \
+             VALUES ($1, $2, $3, 'ip', 'address', $4, $5, 'control') \
              ON CONFLICT (endpoint_id, namespace, key) DO UPDATE SET \
                value = EXCLUDED.value, \
                collected_at = EXCLUDED.collected_at, \
                source = EXCLUDED.source",
         )
+        .bind(&attr_id)
         .bind(endpoint_id)
         .bind(&organization_id)
         .bind(&ip_value)
+        .bind(&now)
         .execute(&state.pool)
         .await?;
     }
@@ -127,6 +151,7 @@ pub async fn handle_posture_report(
     let summary = evaluate_named_postures(&definition_map, &posture_names, &merged);
     let score = compute_posture_score(&merged, &PostureScoringConfig::default_weights());
 
+    let evaluated_at = db::now_rfc3339();
     for def in &definitions {
         if let Some(result) = summary.results.get(&def.name) {
             let failing: Vec<String> = result
@@ -134,18 +159,22 @@ pub async fn handle_posture_report(
                 .iter()
                 .map(|a| format!("{} {:?}", a.attribute, a.operator))
                 .collect();
+            let eval_id = Uuid::new_v4().to_string();
+            let failing_json = serde_json::to_string(&failing)?;
             sqlx::query(
                 "INSERT INTO posture_evaluations \
                    (id, endpoint_id, organization_id, posture_definition_id, passed, \
                     failing_assertions, score, evaluated_at) \
-                 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, now())",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             )
+            .bind(&eval_id)
             .bind(endpoint_id)
             .bind(&organization_id)
-            .bind(def.id)
+            .bind(def.id.to_string())
             .bind(result.passed)
-            .bind(sqlx::types::Json(&failing))
+            .bind(&failing_json)
             .bind(score as i32)
+            .bind(&evaluated_at)
             .execute(&state.pool)
             .await?;
         }
@@ -198,7 +227,6 @@ fn parse_posture_definitions(
         .map(|d| {
             let assertions = d
                 .assertions
-                .0
                 .iter()
                 .filter_map(|raw| parse_assertion(raw).ok())
                 .collect();
@@ -259,10 +287,10 @@ fn compute_enforcement(
 }
 
 pub async fn load_device_attributes(
-    pool: &PgPool,
+    pool: &SqlitePool,
     endpoint_id: &str,
 ) -> anyhow::Result<HashMap<String, PostureValue>> {
-    let rows: Vec<(String, String, sqlx::types::Json<serde_json::Value>)> = sqlx::query_as(
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT namespace, key, value FROM posture_attributes WHERE endpoint_id = $1",
     )
     .bind(endpoint_id)
@@ -276,40 +304,49 @@ pub async fn load_device_attributes(
         } else {
             format!("{namespace}:{key}")
         };
-        if let Ok(parsed) = serde_json::from_value::<PostureValue>(value.0) {
+        if let Ok(parsed) = serde_json::from_str::<PostureValue>(&value) {
             out.insert(attr_key, parsed);
         }
     }
     Ok(out)
 }
 
-async fn load_public_ip(pool: &PgPool, endpoint_id: &str) -> anyhow::Result<Option<String>> {
-    let ip: Option<String> =
-        sqlx::query_scalar("SELECT host(public_ip) FROM devices WHERE endpoint_id = $1")
+async fn load_public_ip(pool: &SqlitePool, endpoint_id: &str) -> anyhow::Result<Option<String>> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT public_ip FROM devices WHERE endpoint_id = $1")
             .bind(endpoint_id)
             .fetch_optional(pool)
             .await?;
-    Ok(ip.filter(|s| !s.is_empty()))
+    Ok(row
+        .and_then(|(ip,)| ip)
+        .map(|s| s.split('/').next().unwrap_or(&s).trim().to_string())
+        .filter(|s| !s.is_empty()))
 }
 
-async fn load_active_network_ids(pool: &PgPool, endpoint_id: &str) -> anyhow::Result<Vec<Uuid>> {
-    let rows: Vec<(Uuid,)> = sqlx::query_as(
+async fn load_active_network_ids(
+    pool: &SqlitePool,
+    endpoint_id: &str,
+) -> anyhow::Result<Vec<Uuid>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT network_id FROM network_memberships \
          WHERE endpoint_id = $1 AND status = 'active'",
     )
     .bind(endpoint_id)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id,)| Uuid::parse_str(&id).ok())
+        .collect())
 }
 
 /// Org defs plus network overrides (same name → network wins).
 async fn load_inherited_posture_definitions(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     network_ids: &[Uuid],
 ) -> anyhow::Result<Vec<PostureDefinitionRow>> {
-    let org_rows: Vec<PostureDefinitionRow> = sqlx::query_as(
+    let org_rows: Vec<PostureDefinitionDbRow> = sqlx::query_as(
         "SELECT id, name, assertions FROM posture_definitions \
          WHERE organization_id = $1 AND network_id IS NULL",
     )
@@ -317,20 +354,42 @@ async fn load_inherited_posture_definitions(
     .fetch_all(pool)
     .await?;
 
-    let mut by_name: HashMap<String, PostureDefinitionRow> =
-        org_rows.into_iter().map(|r| (r.name.clone(), r)).collect();
+    let mut by_name: HashMap<String, PostureDefinitionRow> = HashMap::new();
+    for r in org_rows {
+        if let Ok(id) = Uuid::parse_str(&r.id) {
+            let assertions = serde_json::from_str(&r.assertions).unwrap_or_default();
+            by_name.insert(
+                r.name.clone(),
+                PostureDefinitionRow {
+                    name: r.name,
+                    assertions,
+                    id,
+                },
+            );
+        }
+    }
 
     for network_id in network_ids {
-        let net_rows: Vec<PostureDefinitionRow> = sqlx::query_as(
+        let net_rows: Vec<PostureDefinitionDbRow> = sqlx::query_as(
             "SELECT id, name, assertions FROM posture_definitions \
              WHERE organization_id = $1 AND network_id = $2",
         )
         .bind(organization_id)
-        .bind(network_id)
+        .bind(network_id.to_string())
         .fetch_all(pool)
         .await?;
-        for row in net_rows {
-            by_name.insert(row.name.clone(), row);
+        for r in net_rows {
+            if let Ok(id) = Uuid::parse_str(&r.id) {
+                let assertions = serde_json::from_str(&r.assertions).unwrap_or_default();
+                by_name.insert(
+                    r.name.clone(),
+                    PostureDefinitionRow {
+                        name: r.name,
+                        assertions,
+                        id,
+                    },
+                );
+            }
         }
     }
 
@@ -338,23 +397,23 @@ async fn load_inherited_posture_definitions(
 }
 
 pub(crate) async fn load_settings_row(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     network_id: Option<Uuid>,
 ) -> anyhow::Result<Option<OrgPostureSettingsRow>> {
-    if let Some(nid) = network_id {
-        Ok(sqlx::query_as(
+    let db_row: Option<OrgPostureSettingsDbRow> = if let Some(nid) = network_id {
+        sqlx::query_as(
             "SELECT mode, grace_period_minutes, recheck_on_fail_seconds, notify_user, \
                     notify_admin, auto_reauthorize, default_src_posture \
              FROM posture_org_settings \
              WHERE organization_id = $1 AND network_id = $2",
         )
         .bind(organization_id)
-        .bind(nid)
+        .bind(nid.to_string())
         .fetch_optional(pool)
-        .await?)
+        .await?
     } else {
-        Ok(sqlx::query_as(
+        sqlx::query_as(
             "SELECT mode, grace_period_minutes, recheck_on_fail_seconds, notify_user, \
                     notify_admin, auto_reauthorize, default_src_posture \
              FROM posture_org_settings \
@@ -362,8 +421,18 @@ pub(crate) async fn load_settings_row(
         )
         .bind(organization_id)
         .fetch_optional(pool)
-        .await?)
-    }
+        .await?
+    };
+
+    Ok(db_row.map(|r| OrgPostureSettingsRow {
+        mode: r.mode,
+        grace_period_minutes: r.grace_period_minutes,
+        recheck_on_fail_seconds: r.recheck_on_fail_seconds,
+        notify_user: r.notify_user,
+        notify_admin: r.notify_admin,
+        auto_reauthorize: r.auto_reauthorize,
+        default_src_posture: serde_json::from_str(&r.default_src_posture).unwrap_or_default(),
+    }))
 }
 
 fn mode_rank(mode: &str) -> u8 {
@@ -387,7 +456,7 @@ pub(crate) fn to_enforcement(row: OrgPostureSettingsRow) -> PostureEnforcementCo
 
 /// Inherit settings per network (network ← org), then pick the strictest mode.
 async fn load_inherited_posture_settings(
-    pool: &PgPool,
+    pool: &SqlitePool,
     organization_id: &str,
     network_ids: &[Uuid],
 ) -> anyhow::Result<PostureEnforcementConfig> {

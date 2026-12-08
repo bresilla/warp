@@ -5,10 +5,12 @@
 //! loaded from `tunnel_secrets`.
 
 use crate::server::common::ws::ServerMsg;
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::server::control::ca_crypto;
+use crate::server::control::db;
+use crate::server::control::pg_inet;
 use crate::server::control::state::SharedState;
 use crate::server::control::ws_hub::WsHub;
 
@@ -29,9 +31,9 @@ pub async fn replay_endpoint_workloads(state: &SharedState, endpoint_id: &str) {
 }
 
 #[allow(clippy::type_complexity)]
-async fn replay_tunnels(pool: &PgPool, hub: &WsHub, endpoint_id: &str) -> anyhow::Result<()> {
+async fn replay_tunnels(pool: &SqlitePool, hub: &WsHub, endpoint_id: &str) -> anyhow::Result<()> {
     let rows: Vec<(
-        Uuid,
+        String,
         i32,
         String,
         String,
@@ -50,21 +52,28 @@ async fn replay_tunnels(pool: &PgPool, hub: &WsHub, endpoint_id: &str) -> anyhow
     .fetch_all(pool)
     .await?;
 
-    for (tunnel_id, local_port, protocol, subdomain, public_hostname, auth_token, edge_addr) in rows
+    for (tunnel_id_str, local_port, protocol, subdomain, public_hostname, auth_token, edge_addr) in
+        rows
     {
+        let Ok(tunnel_id) = Uuid::parse_str(&tunnel_id_str) else {
+            tracing::warn!(%tunnel_id_str, %endpoint_id, "skip OpenTunnel replay: invalid tunnel_id");
+            continue;
+        };
         let Some(auth_token) = auth_token.filter(|t| !t.is_empty()) else {
             tracing::warn!(%tunnel_id, %endpoint_id, "skip OpenTunnel replay: missing edge_auth_token");
             continue;
         };
         let Some(edge_addr) = edge_addr.filter(|a| !a.is_empty()) else {
             tracing::warn!(%tunnel_id, %endpoint_id, "skip OpenTunnel replay: edge missing public_key");
+            let now = db::now_rfc3339();
             let _ = sqlx::query(
                 "UPDATE tunnels SET status = 'error', \
-                 error_message = $2, updated_at = now() \
+                 error_message = $2, updated_at = $3 \
                  WHERE id = $1",
             )
-            .bind(tunnel_id)
+            .bind(&tunnel_id_str)
             .bind("Edge has no public key - cannot re-open tunnel on reconnect")
+            .bind(&now)
             .execute(pool)
             .await;
             continue;
@@ -82,7 +91,7 @@ async fn replay_tunnels(pool: &PgPool, hub: &WsHub, endpoint_id: &str) -> anyhow
         hub.push_to(
             endpoint_id,
             ServerMsg::OpenTunnel {
-                tunnel_id: tunnel_id.to_string(),
+                tunnel_id: tunnel_id_str,
                 edge_addr,
                 subdomain,
                 public_hostname,
@@ -100,10 +109,10 @@ async fn replay_tunnels(pool: &PgPool, hub: &WsHub, endpoint_id: &str) -> anyhow
 }
 
 async fn load_redirect_rules(
-    pool: &PgPool,
+    pool: &SqlitePool,
     tunnel_id: Uuid,
 ) -> Vec<crate::server::common::RedirectRule> {
-    let rows: Vec<(String, i32, Option<ipnetwork::IpNetwork>)> = match sqlx::query_as(
+    let rows: Vec<(String, i32, Option<String>)> = match sqlx::query_as(
         "SELECT r.path_pattern, r.target_port, m.assigned_ip \
          FROM tunnel_routing_rules r \
          JOIN tunnels t ON t.id = r.tunnel_id \
@@ -114,7 +123,7 @@ async fn load_redirect_rules(
          WHERE r.tunnel_id = $1 AND r.kind = 'path' \
          ORDER BY r.priority DESC, r.created_at ASC",
     )
-    .bind(tunnel_id)
+    .bind(tunnel_id.to_string())
     .fetch_all(pool)
     .await
     {
@@ -127,10 +136,9 @@ async fn load_redirect_rules(
     rows.into_iter()
         .filter_map(|(path_pattern, target_port, assigned_ip)| {
             u16::try_from(target_port).ok().map(|target_port| {
-                let target_ipv4 = assigned_ip.and_then(|ip| match ip.ip() {
-                    std::net::IpAddr::V4(v4) => Some(v4),
-                    _ => None,
-                });
+                let target_ipv4 = assigned_ip
+                    .as_deref()
+                    .and_then(|ip| pg_inet::parse_ipv4_addr(ip).ok());
                 crate::server::common::RedirectRule {
                     path_pattern,
                     target_port,
@@ -143,19 +151,19 @@ async fn load_redirect_rules(
 
 #[allow(clippy::type_complexity)]
 async fn replay_serves(
-    pool: &PgPool,
+    pool: &SqlitePool,
     hub: &WsHub,
     endpoint_id: &str,
     ca_key: &[u8; 32],
 ) -> anyhow::Result<()> {
     let rows: Vec<(
-        Uuid,
+        String,
         i32,
         String,
         String,
         String,
-        Vec<String>,
-        Vec<String>,
+        String,
+        String,
         Option<String>,
         Option<String>,
     )> = sqlx::query_as(
@@ -170,7 +178,7 @@ async fn replay_serves(
     .fetch_all(pool)
     .await?;
 
-    let desired_ids: Vec<String> = rows.iter().map(|(id, ..)| id.to_string()).collect();
+    let desired_ids: Vec<String> = rows.iter().map(|(id, ..)| id.clone()).collect();
     hub.push_to(
         endpoint_id,
         ServerMsg::ReconcileServes {
@@ -185,8 +193,8 @@ async fn replay_serves(
         protocol,
         internal_hostname,
         access_mode,
-        allowed_tags,
-        allowed_endpoint_ids,
+        allowed_tags_raw,
+        allowed_endpoint_ids_raw,
         certificate_pem,
         encrypted_private_key,
     ) in rows
@@ -215,10 +223,14 @@ async fn replay_serves(
             continue;
         }
 
+        let allowed_tags: Vec<String> = serde_json::from_str(&allowed_tags_raw).unwrap_or_default();
+        let allowed_endpoint_ids: Vec<String> =
+            serde_json::from_str(&allowed_endpoint_ids_raw).unwrap_or_default();
+
         hub.push_to(
             endpoint_id,
             ServerMsg::StartServe {
-                serve_id: serve_id.to_string(),
+                serve_id: serve_id.clone(),
                 port,
                 protocol,
                 internal_hostname,

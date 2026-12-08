@@ -4,7 +4,7 @@ mod auth;
 pub mod ca_crypto;
 pub mod config;
 mod connectivity_relay;
-mod db;
+pub mod db;
 mod device_expiry;
 mod device_expiry_sql;
 mod device_handlers;
@@ -109,7 +109,7 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         )
         .await
         {
-            tracing::error!(?e, "postgres listener terminated");
+            tracing::error!(?e, "sqlite event listener terminated");
         }
     });
 

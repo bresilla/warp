@@ -101,7 +101,7 @@ pub async fn authenticate_with_limit(
         AuthError(StatusCode::UNAUTHORIZED, "unknown device; enroll first")
     })?;
 
-    let active_membership: Option<i64> = sqlx::query_scalar(
+    let active_membership: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM network_memberships WHERE endpoint_id = $1 AND status = 'active'",
     )
     .bind(&endpoint_id)
@@ -112,7 +112,7 @@ pub async fn authenticate_with_limit(
         AuthError(StatusCode::INTERNAL_SERVER_ERROR, "db error")
     })?;
 
-    if active_membership.unwrap_or(0) == 0 {
+    if active_membership == 0 {
         state.metrics.auth_failure("unknown_device");
         return Err(AuthError(
             StatusCode::UNAUTHORIZED,

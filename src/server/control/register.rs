@@ -1,7 +1,8 @@
 use crate::server::audit::AuditEmitter;
 use crate::server::common::EnrollResponse;
+use crate::server::control::db;
 use ed25519_dalek::SigningKey;
-use sqlx::PgPool;
+use sqlx::SqlitePool;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -23,7 +24,7 @@ pub struct RegisterDeviceParams {
 }
 
 pub async fn register_device(
-    pool: &PgPool,
+    pool: &SqlitePool,
     policy_key: &SigningKey,
     audit: &AuditEmitter,
     params: RegisterDeviceParams,
@@ -47,6 +48,9 @@ pub async fn register_device(
         ));
     }
 
+    let now = db::now_rfc3339();
+    let network_id_str = params.network_id.to_string();
+
     let mut tx = pool.begin().await.map_err(|e| {
         (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -56,12 +60,13 @@ pub async fn register_device(
 
     if let Some(token_hash) = params.enrollment_token_hash.as_deref() {
         let consumed = sqlx::query(
-            "UPDATE enrollment_tokens SET used_at = now() \
+            "UPDATE enrollment_tokens SET used_at = $3 \
              WHERE token_hash = $1 AND network_id = $2 \
-               AND used_at IS NULL AND expires_at > now()",
+               AND used_at IS NULL AND expires_at > $3",
         )
         .bind(token_hash)
-        .bind(params.network_id)
+        .bind(&network_id_str)
+        .bind(&now)
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -82,7 +87,7 @@ pub async fn register_device(
     let network_row: Option<(String,)> = sqlx::query_as(
         "SELECT organization_id FROM networks WHERE id = $1 AND organization_id = $2",
     )
-    .bind(params.network_id)
+    .bind(&network_id_str)
     .bind(&params.organization_id)
     .fetch_optional(&mut *tx)
     .await
@@ -100,8 +105,8 @@ pub async fn register_device(
         ));
     }
 
-    let existing_org: Option<String> =
-        sqlx::query_scalar("SELECT organization_id FROM devices WHERE endpoint_id = $1")
+    let existing_device: Option<(String, String)> =
+        sqlx::query_as("SELECT organization_id, metadata FROM devices WHERE endpoint_id = $1")
             .bind(&params.endpoint_id)
             .fetch_optional(&mut *tx)
             .await
@@ -112,6 +117,7 @@ pub async fn register_device(
                 )
             })?;
 
+    let existing_org = existing_device.as_ref().map(|(org, _)| org.clone());
     if let Some(ref org) = existing_org
         && org != &params.organization_id
     {
@@ -156,18 +162,17 @@ pub async fn register_device(
         };
 
         if resource_limit < i64::MAX {
-            let device_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM devices WHERE organization_id = $1",
-            )
-            .bind(&params.organization_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| {
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("db: {e}"),
-                )
-            })?;
+            let device_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE organization_id = $1")
+                    .bind(&params.organization_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("db: {e}"),
+                        )
+                    })?;
 
             if device_count >= resource_limit {
                 return Err((
@@ -204,40 +209,57 @@ pub async fn register_device(
         &params.agent_version,
         params.metadata.clone(),
     );
+    let merged_metadata = merge_json_objects(
+        existing_device.as_ref().map(|(_, raw)| raw.as_str()),
+        initial_metadata,
+    );
+    let merged_metadata_str = serde_json::to_string(&merged_metadata).map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("json: {e}"),
+        )
+    })?;
 
     let labels_json = crate::server::control::device_labels::labels_to_json(
         &params.labels.clone().unwrap_or_default(),
     );
+    let labels_str = serde_json::to_string(&labels_json).map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("json: {e}"),
+        )
+    })?;
 
     sqlx::query(
-        "INSERT INTO devices (endpoint_id, organization_id, tenant_ipv6, type, name, metadata, labels, inactivity_ttl, expired_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint * interval '1 second', NULL) \
+        "INSERT INTO devices (endpoint_id, organization_id, tenant_ipv6, type, name, metadata, labels, inactivity_ttl, expired_at, first_seen, last_seen) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $9) \
          ON CONFLICT (endpoint_id) DO UPDATE \
-         SET metadata = devices.metadata || EXCLUDED.metadata, \
+         SET metadata = EXCLUDED.metadata, \
              type = EXCLUDED.type, \
              name = EXCLUDED.name, \
              labels = CASE \
-               WHEN EXCLUDED.labels = '{}'::jsonb THEN devices.labels \
+               WHEN EXCLUDED.labels = '{}' THEN devices.labels \
                ELSE EXCLUDED.labels \
              END, \
              inactivity_ttl = CASE \
-               WHEN $8::bigint IS NOT NULL THEN $8::bigint * interval '1 second' \
+               WHEN EXCLUDED.inactivity_ttl IS NOT NULL THEN EXCLUDED.inactivity_ttl \
                ELSE devices.inactivity_ttl \
              END, \
              expired_at = CASE \
-               WHEN $8::bigint IS NOT NULL THEN NULL \
+               WHEN EXCLUDED.inactivity_ttl IS NOT NULL THEN NULL \
                ELSE devices.expired_at \
              END, \
-             last_seen = now()",
+             last_seen = EXCLUDED.last_seen",
     )
     .bind(&params.endpoint_id)
     .bind(&params.organization_id)
     .bind(crate::server::control::pg_inet::pg_ipv6_host(tenant_ipv6))
     .bind(&params.device_type)
     .bind(&params.hostname)
-    .bind(initial_metadata)
-    .bind(labels_json)
+    .bind(&merged_metadata_str)
+    .bind(&labels_str)
     .bind(params.expires_in)
+    .bind(&now)
     .execute(&mut *tx)
     .await
     .map_err(|e| {
@@ -250,20 +272,21 @@ pub async fn register_device(
     // Active always wins (token enroll can approve a pending machine).
     // Pending never downgrades an already-active membership.
     sqlx::query(
-        "INSERT INTO network_memberships (endpoint_id, network_id, assigned_ip, status) \
-         VALUES ($1, $2, $3, $4) \
+        "INSERT INTO network_memberships (endpoint_id, network_id, assigned_ip, status, first_seen, last_seen, allocated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5, $5) \
          ON CONFLICT (endpoint_id, network_id) DO UPDATE \
          SET assigned_ip = EXCLUDED.assigned_ip, \
-             last_seen = now(), \
+             last_seen = EXCLUDED.last_seen, \
              status = CASE \
                WHEN EXCLUDED.status = 'active' THEN 'active' \
                ELSE network_memberships.status \
              END",
     )
     .bind(&params.endpoint_id)
-    .bind(params.network_id)
+    .bind(&network_id_str)
     .bind(crate::server::control::pg_inet::pg_host(alloc.ip))
     .bind(&params.membership_status)
+    .bind(&now)
     .execute(&mut *tx)
     .await
     .map_err(|e| {
@@ -277,7 +300,7 @@ pub async fn register_device(
         "SELECT status FROM network_memberships WHERE endpoint_id = $1 AND network_id = $2",
     )
     .bind(&params.endpoint_id)
-    .bind(params.network_id)
+    .bind(&network_id_str)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -298,30 +321,8 @@ pub async fn register_device(
             )
         })?;
 
-    sqlx::query("SELECT pg_notify('warp:org_changed', $1)")
-        .bind(&params.organization_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
-
     sqlx::query("UPDATE networks SET version = version + 1 WHERE id = $1")
-        .bind(params.network_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
-
-    sqlx::query("SELECT pg_notify('warp:network_changed', $1)")
-        .bind(params.network_id.to_string())
+        .bind(&network_id_str)
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -332,7 +333,7 @@ pub async fn register_device(
         })?;
 
     let (network_name,): (String,) = sqlx::query_as("SELECT name FROM networks WHERE id = $1")
-        .bind(params.network_id)
+        .bind(&network_id_str)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {
@@ -348,6 +349,24 @@ pub async fn register_device(
             format!("db: {e}"),
         )
     })?;
+
+    crate::server::control::pg_notify::emit_org_changed(pool, &params.organization_id)
+        .await
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("db: {e}"),
+            )
+        })?;
+
+    crate::server::control::pg_notify::emit_network_changed(pool, params.network_id)
+        .await
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("db: {e}"),
+            )
+        })?;
 
     if let Some(ip) = params.public_ip {
         let _ =
@@ -435,6 +454,22 @@ pub async fn register_device(
             .ok()
             .filter(|s| !s.is_empty()),
     })
+}
+
+fn merge_json_objects(
+    existing_raw: Option<&str>,
+    incoming: serde_json::Value,
+) -> serde_json::Value {
+    let mut base = existing_raw
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let serde_json::Value::Object(map) = incoming {
+        for (k, v) in map {
+            base.insert(k, v);
+        }
+    }
+    serde_json::Value::Object(base)
 }
 
 fn empty_pending_snapshot() -> crate::server::common::EndpointSnapshot {

@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use tower_http::trace::TraceLayer;
 
 use crate::server::control::auth::{AuthError, authenticate};
+use crate::server::control::db;
 use crate::server::control::state::SharedState;
 use crate::server::control::ws::run_ws;
 
@@ -289,7 +290,7 @@ async fn enroll_inner(
 }
 
 async fn apply_enrollment_tags(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::SqlitePool,
     endpoint_id: &str,
     tags: &[String],
 ) -> Result<(), (StatusCode, String)> {
@@ -315,21 +316,22 @@ async fn lookup_enrollment_token(
     token: &str,
 ) -> Result<(String, uuid::Uuid, Vec<String>), (StatusCode, String)> {
     let token_hash = crate::server::control::token_hash::hash_token(token);
+    let now = db::now_rfc3339();
 
-    let row: Option<(String, uuid::Uuid, Option<Vec<String>>)> = sqlx::query_as(
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT n.organization_id, et.network_id, et.tags \
          FROM enrollment_tokens et \
          JOIN networks n ON n.id = et.network_id \
          WHERE et.token_hash = $1 \
-           AND et.used_at IS NULL AND et.expires_at > now() \
-         ",
+           AND et.used_at IS NULL AND et.expires_at > $2",
     )
     .bind(&token_hash)
+    .bind(&now)
     .fetch_optional(&state.pool)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
 
-    let (organization_id, network_id, tags) = row.ok_or_else(|| {
+    let (organization_id, network_id_str, tags_raw) = row.ok_or_else(|| {
         state.metrics.auth_failure("bad_enroll_token");
         (
             StatusCode::UNAUTHORIZED,
@@ -337,7 +339,14 @@ async fn lookup_enrollment_token(
         )
     })?;
 
-    Ok((organization_id, network_id, tags.unwrap_or_default()))
+    let network_id = uuid::Uuid::parse_str(&network_id_str)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db uuid: {e}")))?;
+    let tags: Vec<String> = tags_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+
+    Ok((organization_id, network_id, tags))
 }
 
 async fn resolve_quick_enroll(
@@ -378,15 +387,15 @@ async fn resolve_quick_enroll_network(
     req: &EnrollRequest,
 ) -> Result<uuid::Uuid, (StatusCode, String)> {
     if let Some(network_id) = req.network_id {
-        let exists: Option<(uuid::Uuid,)> =
+        let exists: Option<(String,)> =
             sqlx::query_as("SELECT id FROM networks WHERE id = $1 AND organization_id = $2")
-                .bind(network_id)
+                .bind(network_id.to_string())
                 .bind(organization_id)
                 .fetch_optional(&state.pool)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
         return exists
-            .map(|(id,)| id)
+            .map(|_| network_id)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "network not found".into()));
     }
 
@@ -397,7 +406,7 @@ async fn resolve_quick_enroll_network(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_NETWORK_NAME);
 
-    if let Some((id,)) = sqlx::query_as::<_, (uuid::Uuid,)>(
+    if let Some((id_str,)) = sqlx::query_as::<_, (String,)>(
         "SELECT id FROM networks WHERE organization_id = $1 AND name = $2",
     )
     .bind(organization_id)
@@ -406,6 +415,8 @@ async fn resolve_quick_enroll_network(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?
     {
+        let id = uuid::Uuid::parse_str(&id_str)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db uuid: {e}")))?;
         return Ok(id);
     }
 
@@ -417,7 +428,7 @@ async fn resolve_quick_enroll_network(
 }
 
 async fn ensure_default_network(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::SqlitePool,
     organization_id: &str,
 ) -> Result<uuid::Uuid, (StatusCode, String)> {
     let mut tx = pool
@@ -425,32 +436,34 @@ async fn ensure_default_network(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
 
-    let existing: Option<(uuid::Uuid,)> = sqlx::query_as(
-        "SELECT id FROM networks WHERE organization_id = $1 AND name = $2 FOR UPDATE",
-    )
-    .bind(organization_id)
-    .bind(DEFAULT_NETWORK_NAME)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM networks WHERE organization_id = $1 AND name = $2")
+            .bind(organization_id)
+            .bind(DEFAULT_NETWORK_NAME)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
 
-    if let Some((id,)) = existing {
+    if let Some((id_str,)) = existing {
         tx.commit()
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        let id = uuid::Uuid::parse_str(&id_str)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db uuid: {e}")))?;
         return Ok(id);
     }
 
-    let (id,): (uuid::Uuid,) = sqlx::query_as(
-        "INSERT INTO networks (organization_id, name, cidr, mtu) \
-         VALUES ($1, $2, $3::cidr, $4) \
-         RETURNING id",
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO networks (id, organization_id, name, cidr, mtu) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(id.to_string())
     .bind(organization_id)
     .bind(DEFAULT_NETWORK_NAME)
     .bind(DEFAULT_NETWORK_CIDR)
     .bind(DEFAULT_NETWORK_MTU)
-    .fetch_one(&mut *tx)
+    .execute(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
 
@@ -476,7 +489,7 @@ async fn enroll_status_inner(
          WHERE nm.endpoint_id = $1 AND nm.network_id = $2",
     )
     .bind(&req.endpoint_id)
-    .bind(req.network_id)
+    .bind(req.network_id.to_string())
     .fetch_optional(&state.pool)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
@@ -680,7 +693,7 @@ async fn ws_handler(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
     }
 
-    let network_ids: Vec<uuid::Uuid> = match sqlx::query_scalar(
+    let network_id_rows: Vec<String> = match sqlx::query_scalar(
         "SELECT network_id FROM network_memberships WHERE endpoint_id = $1 AND status = 'active'",
     )
     .bind(&endpoint_id)
@@ -690,6 +703,10 @@ async fn ws_handler(
         Ok(r) => r,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
     };
+    let network_ids: Vec<uuid::Uuid> = network_id_rows
+        .into_iter()
+        .filter_map(|id| uuid::Uuid::parse_str(&id).ok())
+        .collect();
     if network_ids.is_empty() {
         return err(StatusCode::UNAUTHORIZED, "unknown device");
     }
