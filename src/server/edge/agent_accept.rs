@@ -11,7 +11,11 @@ use anyhow::{Context, bail};
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+const MAX_CTRL_LINE_BYTES: u64 = 16 * 1024;
 
 use crate::server::edge::metrics::EdgeMetrics;
 use crate::server::edge::registry::{TunnelRegistry, TunnelSlot};
@@ -79,9 +83,23 @@ pub struct TunnelAuth {
 #[derive(Clone, Default)]
 pub struct AuthStore {
     inner: Arc<dashmap::DashMap<String, TunnelAuth>>,
+    open_auth: bool,
+}
+
+fn ct_sha256_eq(a: &[u8], b: &[u8]) -> bool {
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
+    ha.as_slice().ct_eq(hb.as_slice()).unwrap_u8() == 1
 }
 
 impl AuthStore {
+    pub fn new(open_auth: bool) -> Self {
+        Self {
+            inner: Arc::new(dashmap::DashMap::new()),
+            open_auth,
+        }
+    }
+
     pub fn insert(&self, subdomain: &str, auth: TunnelAuth) {
         self.inner.insert(subdomain.to_ascii_lowercase(), auth);
     }
@@ -94,9 +112,8 @@ impl AuthStore {
 
     pub fn verify(&self, subdomain: &str, token: &str) -> bool {
         match self.inner.get(&subdomain.to_ascii_lowercase()) {
-            Some(expected) => expected.auth_token.as_str() == token,
-            // Open mode when empty: accept reasonably long tokens (dev / pre-seeded).
-            None => self.inner.is_empty() && token.len() >= 16,
+            Some(expected) => ct_sha256_eq(expected.auth_token.as_bytes(), token.as_bytes()),
+            None => self.open_auth && self.inner.is_empty() && token.len() >= 16,
         }
     }
 
@@ -112,12 +129,15 @@ async fn handle_agent(
     auth: AuthStore,
     metrics: EdgeMetrics,
 ) -> anyhow::Result<()> {
-    let (mut send, recv) = conn.accept_bi().await.context("accept control bi")?;
-    let mut reader = BufReader::new(recv);
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut line))
+    let (mut send, recv) = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi())
         .await
-        .context("auth timeout")??;
+        .context("accept control bi timeout")?
+        .context("accept control bi")?;
+    let mut reader = BufReader::new(recv);
+    let line = tokio::time::timeout(Duration::from_secs(15), read_bounded_line(&mut reader))
+        .await
+        .context("auth timeout")??
+        .context("control stream closed before register")?;
 
     let ctrl = EdgeCtrl::from_line(&line)?;
     let EdgeCtrl::Register {
@@ -218,11 +238,64 @@ async fn write_ctrl(send: &mut SendStream, msg: &EdgeCtrl) -> anyhow::Result<()>
     Ok(())
 }
 
-async fn read_ctrl(reader: &mut BufReader<RecvStream>) -> anyhow::Result<Option<EdgeCtrl>> {
+async fn read_bounded_line(reader: &mut BufReader<RecvStream>) -> anyhow::Result<Option<String>> {
     let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    let n = (&mut *reader)
+        .take(MAX_CTRL_LINE_BYTES + 1)
+        .read_line(&mut line)
+        .await?;
     if n == 0 {
         return Ok(None);
     }
+    if n as u64 > MAX_CTRL_LINE_BYTES {
+        bail!("control line exceeds {MAX_CTRL_LINE_BYTES} bytes");
+    }
+    Ok(Some(line))
+}
+
+async fn read_ctrl(reader: &mut BufReader<RecvStream>) -> anyhow::Result<Option<EdgeCtrl>> {
+    let Some(line) = read_bounded_line(reader).await? else {
+        return Ok(None);
+    };
     Ok(Some(EdgeCtrl::from_line(&line)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_auth(token: &str) -> TunnelAuth {
+        TunnelAuth {
+            tunnel_id: "t-1".into(),
+            auth_token: token.into(),
+            local_port: 8080,
+            protocol: "https".into(),
+            basic_auth_user: None,
+            basic_auth_password_hash: None,
+            redirect_rules: Vec::new(),
+            port_mappings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn auth_store_defaults_fail_closed() {
+        let store = AuthStore::default();
+        assert!(!store.verify("app", "0123456789abcdef0123456789abcdef"));
+
+        store.insert("App", sample_auth("secret-token-value-1234"));
+        assert!(store.verify("app", "secret-token-value-1234"));
+        assert!(!store.verify("app", "secret-token-value-9999"));
+        assert!(!store.verify("other", "secret-token-value-1234"));
+    }
+
+    #[test]
+    fn auth_store_open_auth_only_when_enabled() {
+        let store = AuthStore::new(true);
+        assert!(!store.verify("app", "short"));
+        assert!(store.verify("app", "0123456789abcdef"));
+
+        store.insert("app", sample_auth("registered-token-1234"));
+        assert!(!store.verify("other", "0123456789abcdef"));
+        assert!(store.verify("app", "registered-token-1234"));
+    }
 }

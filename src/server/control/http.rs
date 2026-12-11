@@ -3,13 +3,15 @@ use crate::server::common::{
     PollRequest, RegisterRequest,
 };
 use axum::body::Body;
-use axum::extract::{ConnectInfo, FromRequest, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, State, WebSocketUpgrade};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::json;
 use std::net::SocketAddr;
+use std::time::Duration;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::server::control::auth::{AuthError, authenticate};
@@ -17,9 +19,38 @@ use crate::server::control::db;
 use crate::server::control::state::SharedState;
 use crate::server::control::ws::run_ws;
 
-pub async fn serve(state: SharedState) -> anyhow::Result<()> {
-    let public = Router::new()
+pub fn public_router(state: SharedState) -> Router {
+    let standard = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route(
+            "/api/v1/auth/whoami",
+            get(crate::server::control::user_auth::whoami_handler),
+        )
+        .route(
+            "/api/v1/auth/cli-login",
+            get(crate::server::control::user_auth::cli_login_handler),
+        )
+        .route(
+            "/api/v1/auth/cli-exchange",
+            post(crate::server::control::user_auth::cli_exchange_handler),
+        )
+        .route(
+            "/api/v1/auth/ssh-keys",
+            post(crate::server::control::user_auth::add_ssh_key_handler)
+                .get(crate::server::control::user_auth::list_ssh_keys_handler),
+        )
+        .route(
+            "/api/v1/auth/ssh-keys/{id}",
+            delete(crate::server::control::user_auth::delete_ssh_key_handler),
+        )
+        .route(
+            "/api/v1/auth/ssh/challenge",
+            post(crate::server::control::user_auth::ssh_challenge_handler),
+        )
+        .route(
+            "/api/v1/auth/ssh/verify",
+            post(crate::server::control::user_auth::ssh_verify_handler),
+        )
         .route("/v1/enroll", post(enroll_handler))
         .route("/v1/enroll/status", post(enroll_status_handler))
         .route("/v1/register", post(register_handler))
@@ -94,10 +125,6 @@ pub async fn serve(state: SharedState) -> anyhow::Result<()> {
             post(crate::server::control::tunnels::create_subnet_route_handler),
         )
         .route(
-            "/v1/ssh-recordings",
-            post(crate::server::control::ssh::upload_ssh_recording_handler),
-        )
-        .route(
             "/v1/ssh-sessions",
             get(crate::server::control::ssh::list_ssh_sessions_handler),
         )
@@ -121,18 +148,45 @@ pub async fn serve(state: SharedState) -> anyhow::Result<()> {
             "/v1/ssh/auth/verify",
             post(crate::server::control::ssh_auth::verify_ssh_auth_handler),
         )
-        .with_state(state.clone())
-        .layer(TraceLayer::new_for_http());
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ));
+
+    let uploads = Router::new()
+        .route(
+            "/v1/ssh-recordings",
+            post(crate::server::control::ssh::upload_ssh_recording_handler),
+        )
+        .layer(DefaultBodyLimit::max(18 * 1024 * 1024))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(120),
+        ));
+
+    standard
+        .merge(uploads)
+        .with_state(state)
+        .layer(TraceLayer::new_for_http())
+}
+
+pub async fn serve(state: SharedState) -> anyhow::Result<()> {
+    let public = public_router(state.clone());
 
     let internal = Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/ready", get(ready_handler))
         .with_state(state.clone());
 
-    let public_listener = tokio::net::TcpListener::bind(&state.args.bind).await?;
-    let internal_listener = tokio::net::TcpListener::bind(&state.args.internal_bind).await?;
+    let public_listener = tokio::net::TcpListener::bind(state.args.bind_addr()).await?;
+    let internal_listener = tokio::net::TcpListener::bind(state.args.internal_bind_addr()).await?;
 
-    tracing::info!(bind = %state.args.bind, internal = %state.args.internal_bind, "listening");
+    tracing::info!(
+        bind = %state.args.bind_addr(),
+        internal = %state.args.internal_bind_addr(),
+        "listening"
+    );
 
     let public_srv = axum::serve(
         public_listener,
@@ -150,18 +204,129 @@ fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
+fn internal_err(ctx: &str, e: impl std::fmt::Display) -> (StatusCode, String) {
+    tracing::error!(error = %e, context = ctx, "internal error");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal server error".into(),
+    )
+}
+
+fn internal_err_resp(ctx: &str, e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, context = ctx, "internal error");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+}
+
 // ---------- enroll ----------
 
 const DEFAULT_NETWORK_NAME: &str = "default";
 const DEFAULT_NETWORK_CIDR: &str = "10.7.0.0/24";
 const DEFAULT_NETWORK_MTU: i32 = 1280;
 
-async fn enroll_handler(
-    State(state): State<SharedState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Json(req): Json<EnrollRequest>,
-) -> Response {
-    let outcome = enroll_inner(&state, req, Some(addr.ip())).await;
+async fn verify_signed_endpoint_request(
+    state: &SharedState,
+    req: Request<Body>,
+    max_body: usize,
+) -> Result<(String, axum::body::Bytes, Option<std::net::IpAddr>), Box<Response>> {
+    let path = req.uri().path().to_string();
+    let method = req.method().as_str().to_string();
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let (parts, body) = req.into_parts();
+
+    let header_endpoint_id = match parts
+        .headers
+        .get(crate::server::common::HDR_ENDPOINT_ID)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(v) => v.to_string(),
+        None => {
+            state.metrics.auth_failure("missing_id");
+            return Err(Box::new(err(
+                StatusCode::UNAUTHORIZED,
+                "missing X-Endpoint-Id",
+            )));
+        }
+    };
+    if crate::server::common::validate_endpoint_id(&header_endpoint_id).is_err() {
+        state.metrics.auth_failure("bad_id");
+        return Err(Box::new(err(
+            StatusCode::BAD_REQUEST,
+            "invalid X-Endpoint-Id",
+        )));
+    }
+    let ts: i64 = match parts
+        .headers
+        .get(crate::server::common::HDR_TIMESTAMP)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+    {
+        Some(t) => t,
+        None => {
+            state.metrics.auth_failure("bad_ts");
+            return Err(Box::new(err(
+                StatusCode::UNAUTHORIZED,
+                "missing X-Timestamp",
+            )));
+        }
+    };
+    if (jiff::Timestamp::now().as_second() - ts).abs() > crate::server::common::MAX_SKEW_SECS {
+        state.metrics.auth_failure("stale_ts");
+        return Err(Box::new(err(StatusCode::UNAUTHORIZED, "stale timestamp")));
+    }
+    let sig = match parts
+        .headers
+        .get(crate::server::common::HDR_SIGNATURE)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(s) => s.to_string(),
+        None => {
+            state.metrics.auth_failure("missing_sig");
+            return Err(Box::new(err(
+                StatusCode::UNAUTHORIZED,
+                "missing X-Endpoint-Signature",
+            )));
+        }
+    };
+
+    let body_bytes = match axum::body::to_bytes(body, max_body).await {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(Box::new(err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body too large",
+            )));
+        }
+    };
+    let vk = match crate::server::common::signing::verifying_key_from_hex(&header_endpoint_id) {
+        Ok(v) => v,
+        Err(_) => return Err(Box::new(err(StatusCode::BAD_REQUEST, "invalid pubkey"))),
+    };
+    if crate::server::common::signing::verify(&vk, &method, &path, ts, &body_bytes, &sig).is_err() {
+        state.metrics.auth_failure("bad_sig");
+        return Err(Box::new(err(StatusCode::UNAUTHORIZED, "bad signature")));
+    }
+
+    Ok((header_endpoint_id, body_bytes, peer_ip))
+}
+
+async fn enroll_handler(State(state): State<SharedState>, req: Request<Body>) -> Response {
+    let (header_endpoint_id, body_bytes, peer_ip) =
+        match verify_signed_endpoint_request(&state, req, 256 * 1024).await {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+    let parsed: EnrollRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(_) => return err(StatusCode::BAD_REQUEST, "invalid json"),
+    };
+    if parsed.endpoint_id != header_endpoint_id {
+        return err(StatusCode::FORBIDDEN, "endpoint_id mismatch");
+    }
+
+    let outcome = enroll_inner(&state, parsed, peer_ip).await;
     match outcome {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err((code, msg)) => {
@@ -172,11 +337,22 @@ async fn enroll_handler(
     }
 }
 
-async fn enroll_status_handler(
-    State(state): State<SharedState>,
-    Json(req): Json<EnrollStatusRequest>,
-) -> Response {
-    match enroll_status_inner(&state, req).await {
+async fn enroll_status_handler(State(state): State<SharedState>, req: Request<Body>) -> Response {
+    let (header_endpoint_id, body_bytes, _peer_ip) =
+        match verify_signed_endpoint_request(&state, req, 64 * 1024).await {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+
+    let parsed: EnrollStatusRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(_) => return err(StatusCode::BAD_REQUEST, "invalid json"),
+    };
+    if parsed.endpoint_id != header_endpoint_id {
+        return err(StatusCode::FORBIDDEN, "endpoint_id mismatch");
+    }
+
+    match enroll_status_inner(&state, parsed).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err((code, msg)) => err(code, &msg),
     }
@@ -306,7 +482,7 @@ async fn apply_enrollment_tags(
         .bind(&tag)
         .execute(pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("apply_enrollment_tags", e))?;
     }
     Ok(())
 }
@@ -329,7 +505,7 @@ async fn lookup_enrollment_token(
     .bind(&now)
     .fetch_optional(&state.pool)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+    .map_err(|e| internal_err("lookup_enrollment_token", e))?;
 
     let (organization_id, network_id_str, tags_raw) = row.ok_or_else(|| {
         state.metrics.auth_failure("bad_enroll_token");
@@ -339,8 +515,8 @@ async fn lookup_enrollment_token(
         )
     })?;
 
-    let network_id = uuid::Uuid::parse_str(&network_id_str)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db uuid: {e}")))?;
+    let network_id =
+        uuid::Uuid::parse_str(&network_id_str).map_err(|e| internal_err("parse_network_id", e))?;
     let tags: Vec<String> = tags_raw
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
@@ -363,7 +539,7 @@ async fn resolve_quick_enroll(
             .bind(slug)
             .fetch_optional(&state.pool)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+            .map_err(|e| internal_err("resolve_quick_enroll", e))?;
 
     let (organization_id, quick_enroll_enabled) = org.ok_or_else(|| {
         state.metrics.auth_failure("bad_quick_enroll");
@@ -393,7 +569,7 @@ async fn resolve_quick_enroll_network(
                 .bind(organization_id)
                 .fetch_optional(&state.pool)
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+                .map_err(|e| internal_err("resolve_quick_enroll_network_id", e))?;
         return exists
             .map(|_| network_id)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "network not found".into()));
@@ -413,10 +589,9 @@ async fn resolve_quick_enroll_network(
     .bind(name)
     .fetch_optional(&state.pool)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?
+    .map_err(|e| internal_err("resolve_quick_enroll_network_name", e))?
     {
-        let id = uuid::Uuid::parse_str(&id_str)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db uuid: {e}")))?;
+        let id = uuid::Uuid::parse_str(&id_str).map_err(|e| internal_err("parse_network_id", e))?;
         return Ok(id);
     }
 
@@ -431,10 +606,9 @@ async fn ensure_default_network(
     pool: &sqlx::SqlitePool,
     organization_id: &str,
 ) -> Result<uuid::Uuid, (StatusCode, String)> {
-    let mut tx = pool
-        .begin()
+    let mut tx = db::begin_write(pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("ensure_default_network_begin", e))?;
 
     let existing: Option<(String,)> =
         sqlx::query_as("SELECT id FROM networks WHERE organization_id = $1 AND name = $2")
@@ -442,14 +616,14 @@ async fn ensure_default_network(
             .bind(DEFAULT_NETWORK_NAME)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+            .map_err(|e| internal_err("ensure_default_network_select", e))?;
 
     if let Some((id_str,)) = existing {
         tx.commit()
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+            .map_err(|e| internal_err("ensure_default_network_commit", e))?;
         let id = uuid::Uuid::parse_str(&id_str)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db uuid: {e}")))?;
+            .map_err(|e| internal_err("ensure_default_network_uuid", e))?;
         return Ok(id);
     }
 
@@ -465,11 +639,11 @@ async fn ensure_default_network(
     .bind(DEFAULT_NETWORK_MTU)
     .execute(&mut *tx)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+    .map_err(|e| internal_err("ensure_default_network_insert", e))?;
 
     tx.commit()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("ensure_default_network_commit", e))?;
 
     Ok(id)
 }
@@ -492,7 +666,13 @@ async fn enroll_status_inner(
     .bind(req.network_id.to_string())
     .fetch_optional(&state.pool)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+    .map_err(|e| {
+        tracing::error!(?e, "enroll_status db lookup failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error".into(),
+        )
+    })?;
 
     let Some((organization_id, network_name, status)) = row else {
         return Ok(EnrollStatusResponse::Rejected);
@@ -511,7 +691,13 @@ async fn enroll_status_inner(
                 &req.endpoint_id,
             )
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("snapshot: {e}")))?;
+            .map_err(|e| {
+                tracing::error!(?e, "enroll_status snapshot build failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal server error".into(),
+                )
+            })?;
             Ok(EnrollStatusResponse::Active {
                 organization_id,
                 network_id: req.network_id,
@@ -585,7 +771,7 @@ async fn register_handler(State(state): State<SharedState>, req: Request<Body>) 
     .await
     {
         Ok(s) => s,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("snapshot: {e}")),
+        Err(e) => return internal_err_resp("register_snapshot", e),
     };
 
     state.metrics.http_request("register", "200");
@@ -620,7 +806,7 @@ async fn poll_handler(State(state): State<SharedState>, req: Request<Body>) -> R
     .await
     {
         Ok(s) => s,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("snapshot: {e}")),
+        Err(e) => return internal_err_resp("poll_snapshot", e),
     };
 
     state.metrics.http_request("poll", "200");
@@ -677,7 +863,7 @@ async fn ws_handler(
             .await
         {
             Ok(r) => r,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Err(e) => return internal_err_resp("ws_lookup_device", e),
         };
     let organization_id = match device {
         Some(d) => d,
@@ -690,7 +876,7 @@ async fn ws_handler(
             return err(StatusCode::FORBIDDEN, "device expired; re-enroll required");
         }
         Ok(false) => {}
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err_resp("ws_device_expired", e),
     }
 
     let network_id_rows: Vec<String> = match sqlx::query_scalar(
@@ -701,7 +887,7 @@ async fn ws_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err_resp("ws_lookup_networks", e),
     };
     let network_ids: Vec<uuid::Uuid> = network_id_rows
         .into_iter()

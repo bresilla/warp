@@ -9,12 +9,14 @@ pub mod cmds_send;
 pub mod cmds_ssh;
 mod known_hosts;
 mod output;
+pub mod server_config;
 mod state;
 
 pub async fn run_command(
     command: args::Command,
     state_dir: Option<&str>,
     json_logs: bool,
+    client_ctx: server_config::ClientContext,
 ) -> anyhow::Result<()> {
     let quiet = matches!(
         command,
@@ -32,6 +34,9 @@ pub async fn run_command(
             | args::Command::Send(_)
             | args::Command::Login(_)
             | args::Command::Logout(_)
+            | args::Command::Use(_)
+            | args::Command::Whoami(_)
+            | args::Command::SshKey(_)
             | args::Command::Invite(_)
             | args::Command::Requests(_)
             | args::Command::Firewall(_)
@@ -71,8 +76,11 @@ pub async fn run_command(
         args::Command::SshKeyscan(a) => cmds_ssh::run_ssh_keyscan(a).await,
         args::Command::SshProxy(a) => cmds_ssh::run_ssh_proxy(a).await,
         args::Command::Send(a) => cmds_send::run(a).await,
-        args::Command::Login(a) => cmds_bootstrap::run_login(a, state_dir).await,
+        args::Command::Login(a) => cmds_bootstrap::run_login(a, state_dir, client_ctx).await,
         args::Command::Logout(a) => cmds_bootstrap::run_logout(a, state_dir).await,
+        args::Command::Use(a) => cmds_bootstrap::run_use(a, client_ctx),
+        args::Command::Whoami(a) => cmds_bootstrap::run_whoami_cmd(a, client_ctx).await,
+        args::Command::SshKey(a) => cmds_bootstrap::run_ssh_key(a, client_ctx).await,
         args::Command::Validate(a) => cmds::run_validate(a).await,
         args::Command::Reload(a) => cmds::run_reload(a).await,
         args::Command::Labels(a) => cmds_device::run_labels(a, state_dir).await,

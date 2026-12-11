@@ -1,6 +1,6 @@
 # NixOS Service Module
 
-The flake exports `nixosModules.warp` (`nixos/warp.nix`), which configures systemd services for:
+The flake exports `nixosModules.warp` (`nix/module.nix`), which configures systemd services for:
 
 1. `warp-migrate.service` — oneshot service running `warp admin db migrate` after PostgreSQL starts (controlled by `autoMigrate`).
 2. `warp.service` — main control plane (`warp serve`) with persistent `StateDirectory = "warp"`.

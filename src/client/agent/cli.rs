@@ -120,19 +120,22 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
     };
 
     let mut resp = client
-        .enroll(crate::server::common::EnrollRequest {
-            enrollment_token: token,
-            organization_slug: org,
-            network_id,
-            network_name,
-            endpoint_id: identity.endpoint_id_hex(),
-            hostname: hostname.clone(),
-            os: std::env::consts::OS.to_string(),
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            metadata: Some(metadata),
-            labels,
-            expires_in: args.expires_in.clone(),
-        })
+        .enroll(
+            &identity.signing_key,
+            crate::server::common::EnrollRequest {
+                enrollment_token: token,
+                organization_slug: org,
+                network_id,
+                network_name,
+                endpoint_id: identity.endpoint_id_hex(),
+                hostname: hostname.clone(),
+                os: std::env::consts::OS.to_string(),
+                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                metadata: Some(metadata),
+                labels,
+                expires_in: args.expires_in.clone(),
+            },
+        )
         .await
         .context("enroll with control plane")?;
 
@@ -219,10 +222,13 @@ async fn wait_for_approval(
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
         let status = client
-            .enroll_status(crate::server::common::EnrollStatusRequest {
-                endpoint_id: identity.endpoint_id_hex(),
-                network_id: pending.network_id,
-            })
+            .enroll_status(
+                &identity.signing_key,
+                crate::server::common::EnrollStatusRequest {
+                    endpoint_id: identity.endpoint_id_hex(),
+                    network_id: pending.network_id,
+                },
+            )
             .await
             .context("poll enroll status")?;
 

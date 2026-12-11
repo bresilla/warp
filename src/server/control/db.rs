@@ -2,9 +2,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use secrecy::ExposeSecret;
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use crate::server::control::config::Args;
 
@@ -47,5 +46,9 @@ pub async fn connect_url(url: &str) -> anyhow::Result<SqlitePool> {
 }
 
 pub async fn connect(args: &Args) -> anyhow::Result<SqlitePool> {
-    connect_url(args.database_url.expose_secret()).await
+    connect_url(args.database_url_str()).await
+}
+
+pub async fn begin_write(pool: &SqlitePool) -> Result<Transaction<'_, Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
 }

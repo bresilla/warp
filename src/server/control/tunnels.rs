@@ -21,6 +21,28 @@ fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
+fn internal_err(ctx: &str, e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, context = ctx, "internal error in tunnels handler");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+}
+
+fn validate_subdomain_label(raw: &str) -> Result<String, &'static str> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s.len() > 63 {
+        return Err("subdomain must be 1..=63 characters");
+    }
+    if s.starts_with('-') || s.ends_with('-') {
+        return Err("subdomain must not start or end with '-'");
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("subdomain must contain only [a-z0-9-]");
+    }
+    Ok(s)
+}
+
 type ActiveTunnelRow = (
     String,
     String,
@@ -92,9 +114,9 @@ pub async fn edge_register_handler(
 
     let token_hash = hash_token(&token);
     let now = db::now_rfc3339();
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db::begin_write(&state.pool).await {
         Ok(t) => t,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("edge_register_begin", e),
     };
 
     let row: Option<(String, String, String, String, bool)> = match sqlx::query_as(
@@ -109,7 +131,7 @@ pub async fn edge_register_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("edge_register_lookup", e),
     };
 
     let Some((edge_id, name, domain, kind, was_used)) = row else {
@@ -126,7 +148,7 @@ pub async fn edge_register_handler(
                 .await
             {
                 Ok(r) => r,
-                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+                Err(e) => return internal_err("edge_register_existing_pk", e),
             };
         if existing.and_then(|(pk,)| pk).as_deref() != Some(body.endpoint_id.as_str()) {
             return err(StatusCode::UNAUTHORIZED, "edge token already used");
@@ -146,7 +168,7 @@ pub async fn edge_register_handler(
     .execute(&mut *tx)
     .await
     {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("edge_register_update", e);
     }
 
     if !was_used
@@ -157,11 +179,11 @@ pub async fn edge_register_handler(
                 .execute(&mut *tx)
                 .await
     {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("edge_register_mark_used", e);
     }
 
     if let Err(e) = tx.commit().await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("edge_register_commit", e);
     }
 
     let _ = (&body.agent_version, &kind);
@@ -208,7 +230,7 @@ pub async fn edge_heartbeat_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("edge_heartbeat_lookup", e),
     };
 
     let Some(edge_id) = edge_id else {
@@ -246,7 +268,7 @@ pub async fn edge_heartbeat_handler(
         .execute(&state.pool)
         .await
         {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+            return internal_err("edge_heartbeat_update_meta", e);
         }
     } else if let Err(e) = sqlx::query(
         "UPDATE edges SET last_heartbeat_at = $3, active_tunnels = $2, \
@@ -259,7 +281,7 @@ pub async fn edge_heartbeat_handler(
     .execute(&state.pool)
     .await
     {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("edge_heartbeat_update", e);
     }
 
     let hb_id = Uuid::new_v4().to_string();
@@ -303,7 +325,7 @@ pub async fn edge_heartbeat_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("edge_heartbeat_tunnels", e),
     };
 
     let mut tunnel_auth: Vec<serde_json::Value> = Vec::with_capacity(tunnels.len());
@@ -477,14 +499,14 @@ pub async fn create_tunnel_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("create_tunnel_membership", e),
     };
     let Some((network_id_str,)) = membership else {
         return err(StatusCode::FORBIDDEN, "no active network membership");
     };
     let network_id = match Uuid::parse_str(&network_id_str) {
         Ok(id) => id,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db uuid: {e}")),
+        Err(e) => return internal_err("create_tunnel_network_uuid", e),
     };
 
     let metadata_raw: String =
@@ -494,7 +516,7 @@ pub async fn create_tunnel_handler(
             .await
         {
             Ok(m) => m,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Err(e) => return internal_err("create_tunnel_metadata", e),
         };
     let hostname = serde_json::from_str::<serde_json::Value>(&metadata_raw)
         .ok()
@@ -516,7 +538,7 @@ pub async fn create_tunnel_handler(
             .await
             {
                 Ok(r) => r,
-                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+                Err(e) => return internal_err("create_tunnel_edge_id", e),
             }
         }
         Some(name) => match sqlx::query_as(
@@ -530,7 +552,7 @@ pub async fn create_tunnel_handler(
         .await
         {
             Ok(r) => r,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Err(e) => return internal_err("create_tunnel_edge_name", e),
         },
         None => match sqlx::query_as(
             "SELECT id, domain, public_key FROM edges \
@@ -542,7 +564,7 @@ pub async fn create_tunnel_handler(
         .await
         {
             Ok(r) => r,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Err(e) => return internal_err("create_tunnel_edge_auto", e),
         },
     };
 
@@ -568,7 +590,7 @@ pub async fn create_tunnel_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("create_tunnel_settings", e),
     };
     let max_tunnels = settings.as_ref().and_then(|(m, _)| *m).unwrap_or(10).max(1) as i64;
     let active_count: i64 = match sqlx::query_scalar(
@@ -580,7 +602,7 @@ pub async fn create_tunnel_handler(
     .await
     {
         Ok(c) => c,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("create_tunnel_active_count", e),
     };
     if active_count >= max_tunnels {
         return err(
@@ -606,9 +628,19 @@ pub async fn create_tunnel_handler(
         .chars()
         .take(40)
         .collect::<String>();
-    let subdomain = body
-        .subdomain
-        .unwrap_or_else(|| if host.is_empty() { "app".into() } else { host });
+    let subdomain = match body.subdomain.as_deref() {
+        Some(raw) => match validate_subdomain_label(raw) {
+            Ok(valid) => valid,
+            Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+        },
+        None => {
+            if host.is_empty() {
+                "app".into()
+            } else {
+                host
+            }
+        }
+    };
     let base_domain = settings
         .as_ref()
         .and_then(|(_, d)| d.as_ref())
@@ -650,7 +682,7 @@ pub async fn create_tunnel_handler(
         {
             return err(StatusCode::CONFLICT, "subdomain already in use");
         }
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("create_tunnel_insert", e);
     }
 
     if let Err(e) =
@@ -664,7 +696,7 @@ pub async fn create_tunnel_handler(
             .bind(&tunnel_id_str)
             .execute(&state.pool)
             .await;
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("create_tunnel_secret_insert", e);
     }
 
     let _ = crate::server::control::pg_notify::emit_network_changed(&state.pool, network_id).await;
@@ -768,24 +800,24 @@ pub async fn create_subnet_route_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("create_subnet_route_membership", e),
     };
     let Some((network_id_str,)) = membership else {
         return err(StatusCode::FORBIDDEN, "no active network membership");
     };
     let network_id = match Uuid::parse_str(&network_id_str) {
         Ok(id) => id,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db uuid: {e}")),
+        Err(e) => return internal_err("create_subnet_route_uuid", e),
     };
 
     let new_route_id = Uuid::new_v4().to_string();
-    let route_id: String = match sqlx::query_scalar(
+    let route_id: Option<String> = match sqlx::query_scalar(
         "INSERT INTO subnet_routes (id, endpoint_id, network_id, cidr, description, enabled) \
          VALUES ($1, $2, $3, $4, $5, 1) \
          ON CONFLICT (network_id, cidr) DO UPDATE \
-           SET endpoint_id = EXCLUDED.endpoint_id, \
-               description = COALESCE(EXCLUDED.description, subnet_routes.description), \
+           SET description = COALESCE(EXCLUDED.description, subnet_routes.description), \
                enabled = 1 \
+           WHERE lower(subnet_routes.endpoint_id) = lower(EXCLUDED.endpoint_id) \
          RETURNING id",
     )
     .bind(&new_route_id)
@@ -793,11 +825,17 @@ pub async fn create_subnet_route_handler(
     .bind(&network_id_str)
     .bind(cidr.to_string())
     .bind(body.description.as_deref())
-    .fetch_one(&state.pool)
+    .fetch_optional(&state.pool)
     .await
     {
         Ok(id) => id,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("create_subnet_route_upsert", e),
+    };
+    let Some(route_id) = route_id else {
+        return err(
+            StatusCode::CONFLICT,
+            "subnet route already advertised by another endpoint",
+        );
     };
 
     let _ = crate::server::control::pg_notify::emit_network_changed(&state.pool, network_id).await;
@@ -899,7 +937,7 @@ async fn tunnel_status_update_inner(
                     .await;
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => internal_err("tunnel_status_update", e),
     }
 }
 
@@ -935,6 +973,24 @@ pub async fn edge_traffic_handler(
         Some(t) => t,
         None => return err(StatusCode::UNAUTHORIZED, "missing Bearer token"),
     };
+    let token_hash = hash_token(&token);
+    let edge_row: Option<(String, String, String)> = match sqlx::query_as(
+        "SELECT e.id, e.organization_id, e.kind FROM edges e \
+         JOIN edge_registration_tokens t ON t.edge_id = e.id \
+         WHERE t.token_hash = $1 AND e.status <> 'disabled' \
+         LIMIT 1",
+    )
+    .bind(&token_hash)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_err("edge_traffic_auth", e),
+    };
+    let Some((edge_id, organization_id, kind)) = edge_row else {
+        return err(StatusCode::UNAUTHORIZED, "unknown edge");
+    };
+
     let body_bytes = match axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid body"),
@@ -949,24 +1005,6 @@ pub async fn edge_traffic_handler(
     if body.logs.len() > 500 {
         return err(StatusCode::BAD_REQUEST, "too many log lines (max 500)");
     }
-
-    let token_hash = hash_token(&token);
-    let edge_row: Option<(String, String, String)> = match sqlx::query_as(
-        "SELECT e.id, e.organization_id, e.kind FROM edges e \
-         JOIN edge_registration_tokens t ON t.edge_id = e.id \
-         WHERE t.token_hash = $1 AND e.status <> 'disabled' \
-         LIMIT 1",
-    )
-    .bind(&token_hash)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
-    };
-    let Some((edge_id, organization_id, kind)) = edge_row else {
-        return err(StatusCode::UNAUTHORIZED, "unknown edge");
-    };
 
     let _ = &kind;
     let meter_usage = false;
@@ -1094,6 +1132,24 @@ pub async fn edge_usage_handler(State(state): State<SharedState>, req: Request<B
         Some(t) => t,
         None => return err(StatusCode::UNAUTHORIZED, "missing Bearer token"),
     };
+    let token_hash = hash_token(&token);
+    let edge: Option<(String,)> = match sqlx::query_as(
+        "SELECT e.id FROM edges e \
+         JOIN edge_registration_tokens t ON t.edge_id = e.id \
+         WHERE t.token_hash = $1 AND e.status <> 'disabled' \
+         LIMIT 1",
+    )
+    .bind(&token_hash)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_err("edge_usage_auth", e),
+    };
+    if edge.is_none() {
+        return err(StatusCode::UNAUTHORIZED, "unknown edge");
+    }
+
     let body_bytes = match axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid body"),
@@ -1109,7 +1165,6 @@ pub async fn edge_usage_handler(State(state): State<SharedState>, req: Request<B
         return err(StatusCode::BAD_REQUEST, "too many entries (max 500)");
     }
 
-    let _ = (&state, &token);
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "accepted": 0, "metering": false })),
@@ -1151,4 +1206,22 @@ pub async fn expire_tunnels(state: &SharedState) -> anyhow::Result<()> {
         tracing::info!(%tunnel_id, %endpoint_id, "tunnel expired by TTL");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_subdomain_label;
+
+    #[test]
+    fn subdomain_label_validation_enforces_rfc1035_label() {
+        assert_eq!(validate_subdomain_label("My-App-1"), Ok("my-app-1".into()));
+        assert_eq!(validate_subdomain_label("a"), Ok("a".into()));
+        assert!(validate_subdomain_label("").is_err());
+        assert!(validate_subdomain_label("-bad").is_err());
+        assert!(validate_subdomain_label("bad-").is_err());
+        assert!(validate_subdomain_label("a.b").is_err());
+        assert!(validate_subdomain_label("a/b").is_err());
+        assert!(validate_subdomain_label("a_b").is_err());
+        assert!(validate_subdomain_label(&"a".repeat(64)).is_err());
+    }
 }

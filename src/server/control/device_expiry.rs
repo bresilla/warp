@@ -157,19 +157,21 @@ async fn soft_expire_due_devices(
     Ok(count)
 }
 
+type CleanupDeviceRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
 async fn hard_delete_due_devices(
     pool: &SqlitePool,
     ws_hub: &WsHub,
     audit: &crate::server::audit::AuditEmitter,
 ) -> anyhow::Result<u64> {
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-    )> = sqlx::query_as(
+    let rows: Vec<CleanupDeviceRow> = sqlx::query_as(
         "SELECT d.endpoint_id, d.organization_id, d.last_seen, \
                     d.expired_at, CAST(d.inactivity_ttl AS TEXT), o.settings \
              FROM devices d \
@@ -215,7 +217,7 @@ async fn soft_expire_device(
     endpoint_id: &str,
     organization_id: &str,
 ) -> anyhow::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db::begin_write(pool).await?;
     let now = db::now_rfc3339();
 
     let updated = sqlx::query(
@@ -312,7 +314,7 @@ async fn hard_delete_device(
     endpoint_id: &str,
     organization_id: &str,
 ) -> anyhow::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db::begin_write(pool).await?;
 
     let memberships: Vec<(String,)> =
         sqlx::query_as("SELECT network_id FROM network_memberships WHERE endpoint_id = $1")

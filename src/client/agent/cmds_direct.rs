@@ -575,22 +575,25 @@ pub async fn run_upgrade(args: UpgradeArgs, state_dir: Option<&str>) -> anyhow::
         env!("CARGO_PKG_VERSION"),
     );
     let resp = client
-        .enroll(crate::server::common::EnrollRequest {
-            enrollment_token: Some(token.clone()),
-            organization_slug: None,
-            network_id: None,
-            network_name: Some(direct.network_name.clone()),
-            endpoint_id: identity.endpoint_id_hex(),
-            hostname: direct.hostname.clone(),
-            os: std::env::consts::OS.to_string(),
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            metadata: Some(serde_json::json!({
-                "direct_upgrade": import,
-                "system": meta,
-            })),
-            labels: None,
-            expires_in: None,
-        })
+        .enroll(
+            &identity.signing_key,
+            crate::server::common::EnrollRequest {
+                enrollment_token: Some(token.clone()),
+                organization_slug: None,
+                network_id: None,
+                network_name: Some(direct.network_name.clone()),
+                endpoint_id: identity.endpoint_id_hex(),
+                hostname: direct.hostname.clone(),
+                os: std::env::consts::OS.to_string(),
+                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                metadata: Some(serde_json::json!({
+                    "direct_upgrade": import,
+                    "system": meta,
+                })),
+                labels: None,
+                expires_in: None,
+            },
+        )
         .await
         .context("enroll into Managed during upgrade")?;
 

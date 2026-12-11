@@ -17,6 +17,15 @@ fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
+fn internal_err(ctx: &str, e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, context = ctx, "internal error in connectivity_relay handler");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+}
+
+fn normalize_relay_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
 fn bearer_token(req: &Request<Body>) -> Option<String> {
     req.headers()
         .get(axum::http::header::AUTHORIZATION)
@@ -89,9 +98,9 @@ pub async fn connectivity_relay_register_handler(
     }
 
     let token_hash = hash_token(&token);
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match crate::server::control::db::begin_write(&state.pool).await {
         Ok(t) => t,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("relay_register_begin", e),
     };
 
     let now = crate::server::control::db::now_rfc3339();
@@ -108,15 +117,26 @@ pub async fn connectivity_relay_register_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("relay_register_lookup", e),
     };
 
-    let Some((relay_id, name, _existing_url, was_used, organization_id)) = row else {
+    let Some((relay_id, name, existing_url, was_used, organization_id)) = row else {
         return err(
             StatusCode::UNAUTHORIZED,
             "invalid or expired relay registration token",
         );
     };
+
+    // First use claims the token; reuse is allowed only for the same relay URL.
+    if was_used
+        && (existing_url.trim().is_empty()
+            || normalize_relay_url(&existing_url) != normalize_relay_url(&body.url))
+    {
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "relay registration token already used",
+        );
+    }
 
     if let Err(e) = sqlx::query(
         "UPDATE relays SET url = $2, region = $3, qad_enabled = $4, \
@@ -134,7 +154,7 @@ pub async fn connectivity_relay_register_handler(
     .execute(&mut *tx)
     .await
     {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("relay_register_update", e);
     }
 
     if !was_used
@@ -145,11 +165,11 @@ pub async fn connectivity_relay_register_handler(
                 .execute(&mut *tx)
                 .await
     {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("relay_register_mark_used", e);
     }
 
     if let Err(e) = tx.commit().await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("relay_register_commit", e);
     }
 
     if let Some(org_id) = organization_id.as_deref() {
@@ -203,7 +223,7 @@ pub async fn connectivity_relay_heartbeat_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("relay_heartbeat_lookup", e),
     };
 
     let Some((relay_id, organization_id)) = row else {
@@ -227,7 +247,7 @@ pub async fn connectivity_relay_heartbeat_handler(
     .execute(&state.pool)
     .await
     {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("relay_heartbeat_update", e);
     }
 
     let metrics_json = body
@@ -279,6 +299,28 @@ pub async fn connectivity_relay_usage_handler(
         Some(t) => t,
         None => return err(StatusCode::UNAUTHORIZED, "missing Bearer token"),
     };
+    let token_hash = hash_token(&token);
+    let relay: Option<(String,)> = match sqlx::query_as(
+        "SELECT r.id FROM relays r \
+         JOIN relay_registration_tokens t ON t.relay_id = r.id \
+         WHERE t.token_hash = $1 \
+           AND r.status <> 'suspended' \
+           AND r.suspended_at IS NULL",
+    )
+    .bind(&token_hash)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(?e, "relay token lookup failed");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+        }
+    };
+    if relay.is_none() {
+        return err(StatusCode::UNAUTHORIZED, "unknown relay");
+    }
+
     let body_bytes = match axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid body"),
@@ -294,7 +336,6 @@ pub async fn connectivity_relay_usage_handler(
         return err(StatusCode::BAD_REQUEST, "too many entries (max 500)");
     }
 
-    let _ = (&state, &token);
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "accepted": 0, "metering": false })),

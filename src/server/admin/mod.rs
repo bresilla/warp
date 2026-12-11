@@ -1,17 +1,27 @@
 mod extended;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use clap::{Args, Subcommand};
 use ed25519_dalek::SigningKey;
+use jiff::Timestamp;
 use rand::RngExt;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use crate::client::cli::server_config::write_private_file_atomic;
+use crate::server::control::config::ServerFileConfig;
 use crate::server::control::db::{connect_url, now_rfc3339, offset_rfc3339};
+use crate::server::control::jwt::{
+    HS512_MIN_KEY_LEN, ReadWriteAdmin, ServworksClaims, TokenAlg, TokenVerifier, WarpAccess,
+    generate_hs512_key_b64, generate_mldsa65_keypair_b64, load_hmac_key_file,
+    load_mldsa65_secret_file,
+};
 use crate::server::control::token_hash::hash_token;
 use extended::{
     ApiKeyAdminCommand, ApiKeySummary, AuditLogSummary, CaAdminCommand, DomainAdminCommand,
@@ -23,8 +33,13 @@ use extended::{
     TransferAdminCommand, TransferSummary, TunnelRuleSummary, UserAdminCommand, UserSummary,
 };
 
-pub const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init.sql", include_str!("../migrations/0001_init.sql"))];
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_init.sql", include_str!("../migrations/0001_init.sql")),
+    (
+        "0002_unified_auth.sql",
+        include_str!("../migrations/0002_unified_auth.sql"),
+    ),
+];
 
 const SYSTEM_USER_ID: &str = "warp-system";
 const DEFAULT_DATABASE_URL: &str = "sqlite:///var/lib/warp/warp.db?mode=rwc";
@@ -34,6 +49,10 @@ pub struct AdminArgs {
     /// SQLite database path or URL
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: Option<String>,
+
+    /// Optional server TOML config file (used by `admin token create`)
+    #[arg(long, env = "WARP_SERVER_CONFIG", global = true)]
+    pub config: Option<PathBuf>,
 
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
@@ -151,10 +170,15 @@ pub enum AdminCommand {
         #[command(subcommand)]
         command: ApiKeyAdminCommand,
     },
-    /// Manage device enrollment tokens
+    /// Manage post-quantum auth tokens and signing keys
     Token {
         #[command(subcommand)]
         command: TokenAdminCommand,
+    },
+    /// Manage device enrollment tokens
+    EnrollToken {
+        #[command(subcommand)]
+        command: EnrollTokenAdminCommand,
     },
     /// Audit log utilities
     Audit {
@@ -360,6 +384,47 @@ pub enum TunnelAdminCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum TokenAdminCommand {
+    /// Generate an HS512 or ML-DSA-65 signing key
+    Keygen {
+        #[arg(long, default_value = "hs512")]
+        alg: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Mint a signed PQ JWT and record its jti in auth_tokens
+    Create {
+        #[arg(long)]
+        sub: String,
+        #[arg(long, default_value = "admin-cli")]
+        name: String,
+        #[arg(long)]
+        alg: Option<String>,
+        #[arg(long, default_value = "30d")]
+        ttl: String,
+        #[arg(long, default_value_t = false)]
+        admin: bool,
+        #[arg(long = "org")]
+        orgs: Vec<String>,
+        #[arg(long = "network")]
+        networks: Vec<String>,
+        #[arg(long = "aud")]
+        audiences: Vec<String>,
+        #[arg(long)]
+        issuer: Option<String>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// List recorded PQ auth tokens
+    List {
+        #[arg(long)]
+        subject: Option<String>,
+    },
+    /// Revoke a token by jti (upserts a tombstone even for externally minted jtis)
+    Revoke { jti: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnrollTokenAdminCommand {
     /// List enrollment tokens
     List {
         #[arg(long)]
@@ -642,7 +707,7 @@ pub struct TunnelSummary {
 }
 
 #[derive(sqlx::FromRow)]
-pub(self) struct TunnelRow {
+struct TunnelRow {
     id: String,
     organization_id: String,
     network_id: String,
@@ -660,7 +725,7 @@ pub(self) struct TunnelRow {
 }
 
 impl TunnelRow {
-    pub(self) fn into_summary(self) -> Result<TunnelSummary> {
+    fn into_summary(self) -> Result<TunnelSummary> {
         Ok(TunnelSummary {
             id: parse_uuid(&self.id)?,
             organization_id: self.organization_id,
@@ -757,6 +822,7 @@ pub struct IssuedToken {
 
 pub async fn run(args: AdminArgs) -> Result<()> {
     let json = args.json;
+    let server_config_path = args.config.clone();
     if matches!(args.command, AdminCommand::GenKey) {
         let keys = generate_keys();
         if json {
@@ -768,6 +834,12 @@ pub async fn run(args: AdminArgs) -> Result<()> {
             println!("WARP_AUDIT_HMAC_KEY={}", keys.audit_hmac_key_hex);
         }
         return Ok(());
+    }
+    if let AdminCommand::Token {
+        command: TokenAdminCommand::Keygen { alg, out },
+    } = args.command
+    {
+        return run_token_keygen(&alg, out.as_deref(), json);
     }
 
     let database_url = args
@@ -870,7 +942,10 @@ pub async fn run(args: AdminArgs) -> Result<()> {
         AdminCommand::User { command } => extended::run_user(&pool, command, json).await?,
         AdminCommand::Role { command } => extended::run_role(&pool, command, json).await?,
         AdminCommand::ApiKey { command } => extended::run_api_key(&pool, command, json).await?,
-        AdminCommand::Token { command } => run_token(&pool, command, json).await?,
+        AdminCommand::Token { command } => {
+            run_auth_token(&pool, command, server_config_path.as_deref(), json).await?
+        }
+        AdminCommand::EnrollToken { command } => run_enroll_token(&pool, command, json).await?,
         AdminCommand::Audit {
             command: AuditAdminCommand::Verify { org },
         } => {
@@ -972,7 +1047,7 @@ async fn resolve_org_id(pool: &SqlitePool, org: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("organization not found: {org}"))
 }
 
-async fn run_migrations(pool: &SqlitePool) -> Result<MigrateOutput> {
+pub async fn run_migrations(pool: &SqlitePool) -> Result<MigrateOutput> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _warp_migrations (
              name TEXT PRIMARY KEY,
@@ -1728,15 +1803,359 @@ async fn run_tunnel(pool: &SqlitePool, command: TunnelAdminCommand, json: bool) 
     Ok(())
 }
 
-async fn run_token(pool: &SqlitePool, command: TokenAdminCommand, json: bool) -> Result<()> {
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct AuthTokenRow {
+    pub jti: String,
+    pub name: String,
+    pub subject: String,
+    pub expires_at: i64,
+    pub revoked: i64,
+    pub created_at: i64,
+}
+
+fn run_token_keygen(alg: &str, out: Option<&std::path::Path>, json: bool) -> Result<()> {
+    match alg.to_ascii_lowercase().as_str() {
+        "hs512" => {
+            let secret = generate_hs512_key_b64();
+            if let Some(path) = out {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                write_private_file_atomic(path, format!("{secret}\n").as_bytes())?;
+                let payload = serde_json::json!({
+                    "alg": "HS512",
+                    "out": path.display().to_string(),
+                });
+                print_output(json, &payload, || {
+                    println!("wrote HS512 key to {}", path.display());
+                })?;
+            } else {
+                let payload = serde_json::json!({
+                    "alg": "HS512",
+                    "secret": secret,
+                });
+                print_output(json, &payload, || println!("{secret}"))?;
+            }
+            Ok(())
+        }
+        "mldsa65" | "ml-dsa-65" => {
+            let (seed_b64, pubkey_b64) = generate_mldsa65_keypair_b64();
+            if let Some(path) = out {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let pub_path = PathBuf::from(format!("{}.pub", path.display()));
+                write_private_file_atomic(path, format!("{seed_b64}\n").as_bytes())?;
+                std::fs::write(&pub_path, format!("{pubkey_b64}\n"))
+                    .with_context(|| format!("write {}", pub_path.display()))?;
+                let payload = serde_json::json!({
+                    "alg": "ML-DSA-65",
+                    "secret_file": path.display().to_string(),
+                    "pubkey_file": pub_path.display().to_string(),
+                });
+                print_output(json, &payload, || {
+                    println!("wrote ML-DSA-65 secret to {}", path.display());
+                    println!("wrote ML-DSA-65 pubkey to {}", pub_path.display());
+                })?;
+            } else {
+                let payload = serde_json::json!({
+                    "alg": "ML-DSA-65",
+                    "secret": seed_b64,
+                    "pubkey": pubkey_b64,
+                });
+                print_output(json, &payload, || {
+                    println!("secret={seed_b64}");
+                    println!("pubkey={pubkey_b64}");
+                })?;
+            }
+            Ok(())
+        }
+        other => bail!("unsupported algorithm {other:?} (expected hs512 or mldsa65)"),
+    }
+}
+
+fn parse_ttl_secs(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if let Some(v) = trimmed.strip_suffix('d') {
+        return v
+            .parse::<i64>()
+            .context("invalid ttl days")?
+            .checked_mul(86_400)
+            .context("ttl days overflow");
+    }
+    if let Some(v) = trimmed.strip_suffix('h') {
+        return v
+            .parse::<i64>()
+            .context("invalid ttl hours")?
+            .checked_mul(3_600)
+            .context("ttl hours overflow");
+    }
+    if let Some(v) = trimmed.strip_suffix('m') {
+        return v
+            .parse::<i64>()
+            .context("invalid ttl minutes")?
+            .checked_mul(60)
+            .context("ttl minutes overflow");
+    }
+    if let Some(v) = trimmed.strip_suffix('s') {
+        return v.parse::<i64>().context("invalid ttl seconds");
+    }
+    trimmed.parse::<i64>().context("invalid ttl seconds")
+}
+
+fn parse_resource_grant(spec: &str) -> Result<(String, ReadWriteAdmin)> {
+    let (pattern, perms_str) = match spec.split_once(':') {
+        Some((pat, p)) => (pat.trim(), p.trim()),
+        None => (spec.trim(), "read"),
+    };
+    if pattern.is_empty() {
+        bail!("empty resource pattern in {spec:?}");
+    }
+    let mut perms = ReadWriteAdmin::default();
+    for tok in perms_str.split(',') {
+        match tok.trim().to_ascii_lowercase().as_str() {
+            "read" | "r" => perms.read = true,
+            "write" | "w" => perms.write = true,
+            "admin" | "a" => perms.admin = true,
+            "rw" => {
+                perms.read = true;
+                perms.write = true;
+            }
+            "*" | "all" => {
+                perms.read = true;
+                perms.write = true;
+                perms.admin = true;
+            }
+            other => bail!("unknown permission {other:?} in {spec:?}"),
+        }
+    }
+    Ok((pattern.to_string(), perms))
+}
+
+async fn run_auth_token(
+    pool: &SqlitePool,
+    command: TokenAdminCommand,
+    config_path: Option<&std::path::Path>,
+    json: bool,
+) -> Result<()> {
     match command {
-        TokenAdminCommand::List { network } => {
+        TokenAdminCommand::Keygen { .. } => unreachable!(),
+        TokenAdminCommand::Create {
+            sub,
+            name,
+            alg,
+            ttl,
+            admin,
+            orgs,
+            networks,
+            audiences,
+            issuer,
+            key_file,
+        } => {
+            let file_cfg = match config_path {
+                Some(p) => ServerFileConfig::load(p)?,
+                None => ServerFileConfig::default(),
+            };
+            let chosen_alg = match alg.as_deref() {
+                Some(raw) => match raw.parse::<TokenAlg>()? {
+                    TokenAlg::Hs256 => bail!("HS256 is verify-only"),
+                    other => Some(other),
+                },
+                None => None,
+            };
+
+            let mut hs512 = None;
+            let mut mldsa65_sk = None;
+            if let Some(path) = key_file.as_deref() {
+                match chosen_alg.unwrap_or(TokenAlg::Hs512) {
+                    TokenAlg::Hs512 => {
+                        hs512 = Some(load_hmac_key_file(path, HS512_MIN_KEY_LEN)?);
+                    }
+                    TokenAlg::MlDsa65 => {
+                        mldsa65_sk = Some(load_mldsa65_secret_file(path)?);
+                    }
+                    TokenAlg::Hs256 => bail!("HS256 is verify-only"),
+                }
+            } else {
+                let hs512_file = file_cfg
+                    .auth
+                    .token
+                    .as_ref()
+                    .and_then(|t| t.hs512_secret_file.clone())
+                    .or_else(|| {
+                        std::env::var_os("WARP_TOKEN_HS512_SECRET_FILE").map(PathBuf::from)
+                    });
+                let mldsa_file = file_cfg
+                    .auth
+                    .token
+                    .as_ref()
+                    .and_then(|t| t.mldsa65_secret_file.clone())
+                    .or_else(|| {
+                        std::env::var_os("WARP_TOKEN_MLDSA65_SECRET_FILE").map(PathBuf::from)
+                    });
+                if let Some(p) = hs512_file {
+                    hs512 = Some(load_hmac_key_file(&p, HS512_MIN_KEY_LEN)?);
+                }
+                if let Some(p) = mldsa_file {
+                    mldsa65_sk = Some(load_mldsa65_secret_file(&p)?);
+                }
+            }
+
+            let ttl_secs = parse_ttl_secs(&ttl)?;
+            if ttl_secs <= 0 {
+                bail!("ttl must be positive");
+            }
+
+            let mut org_map: BTreeMap<String, ReadWriteAdmin> = BTreeMap::new();
+            for item in &orgs {
+                let (pat, p) = parse_resource_grant(item)?;
+                org_map.entry(pat).or_default().merge_or(&p);
+            }
+            let mut net_map: BTreeMap<String, ReadWriteAdmin> = BTreeMap::new();
+            for item in &networks {
+                let (pat, p) = parse_resource_grant(item)?;
+                net_map.entry(pat).or_default().merge_or(&p);
+            }
+            let warp_perms = if org_map.is_empty() && net_map.is_empty() {
+                None
+            } else {
+                Some(WarpAccess {
+                    orgs: org_map,
+                    networks: net_map,
+                })
+            };
+
+            let resolved_issuer = issuer
+                .or_else(|| file_cfg.auth.token.as_ref().and_then(|t| t.issuer.clone()))
+                .or_else(|| {
+                    std::env::var("WARP_TOKEN_ISSUER")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                });
+            let default_aud = file_cfg
+                .auth
+                .token
+                .as_ref()
+                .and_then(|t| t.audience.clone())
+                .or_else(|| {
+                    std::env::var("WARP_TOKEN_AUDIENCE")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "warp".to_string());
+
+            let verifier = TokenVerifier::from_materials(
+                hs512,
+                mldsa65_sk,
+                None,
+                None,
+                resolved_issuer,
+                Some(default_aud),
+            )?;
+            let servworks = ServworksClaims {
+                admin,
+                warp: warp_perms,
+                ..Default::default()
+            };
+            let (token, claims, sign_alg) = verifier
+                .issue(
+                    sub.clone(),
+                    Duration::from_secs(ttl_secs as u64),
+                    audiences,
+                    servworks,
+                    chosen_alg,
+                )
+                .context(
+                    "no signing key configured; pass --config, --key-file, or WARP_TOKEN_*_SECRET_FILE",
+                )?;
+
+            sqlx::query(
+                "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at) \
+                 VALUES ($1, $2, $3, $4, 0, $5)",
+            )
+            .bind(&claims.jti)
+            .bind(&name)
+            .bind(&sub)
+            .bind(claims.exp as i64)
+            .bind(claims.iat as i64)
+            .execute(pool)
+            .await
+            .context("insert auth_tokens row (run `warp admin db migrate` first)")?;
+
+            let out = serde_json::json!({
+                "token": token,
+                "jti": claims.jti,
+                "sub": sub,
+                "name": name,
+                "alg": sign_alg.as_str(),
+                "expires_at": claims.exp,
+            });
+            print_output(json, &out, || {
+                println!("{token}");
+            })?;
+        }
+        TokenAdminCommand::List { subject } => {
+            let rows: Vec<AuthTokenRow> = match subject {
+                Some(sub) => {
+                    sqlx::query_as(
+                        "SELECT jti, name, subject, expires_at, revoked, created_at \
+                         FROM auth_tokens WHERE subject = $1 ORDER BY created_at DESC",
+                    )
+                    .bind(sub)
+                    .fetch_all(pool)
+                    .await?
+                }
+                None => {
+                    sqlx::query_as(
+                        "SELECT jti, name, subject, expires_at, revoked, created_at \
+                         FROM auth_tokens ORDER BY created_at DESC",
+                    )
+                    .fetch_all(pool)
+                    .await?
+                }
+            };
+            print_output(json, &rows, || {
+                for r in &rows {
+                    let status = if r.revoked != 0 { "revoked" } else { "active" };
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        r.jti, r.subject, r.name, r.expires_at, status
+                    );
+                }
+            })?;
+        }
+        TokenAdminCommand::Revoke { jti } => {
+            let now = Timestamp::now().as_second();
+            sqlx::query(
+                "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at) \
+                 VALUES ($1, 'revoked-tombstone', '', 0, 1, $2) \
+                 ON CONFLICT(jti) DO UPDATE SET revoked = 1",
+            )
+            .bind(&jti)
+            .bind(now)
+            .execute(pool)
+            .await?;
+            let out = serde_json::json!({ "jti": jti, "revoked": true });
+            print_output(json, &out, || println!("revoked token {jti}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_enroll_token(
+    pool: &SqlitePool,
+    command: EnrollTokenAdminCommand,
+    json: bool,
+) -> Result<()> {
+    match command {
+        EnrollTokenAdminCommand::List { network } => {
             let rows = list_tokens(pool, network).await?;
             print_output(json, &rows, || {
                 for r in &rows {
+                    let prefix = &r.token_hash[..r.token_hash.len().min(12)];
                     println!(
                         "{}\t{}\t{}\t{}",
-                        &r.token_hash[..12],
+                        prefix,
                         r.network_id,
                         r.expires_at,
                         r.used_at.as_deref().unwrap_or("unused"),
@@ -1744,7 +2163,7 @@ async fn run_token(pool: &SqlitePool, command: TokenAdminCommand, json: bool) ->
                 }
             })?;
         }
-        TokenAdminCommand::Create {
+        EnrollTokenAdminCommand::Create {
             network,
             ttl_minutes,
             tags,
@@ -1786,9 +2205,11 @@ async fn run_token(pool: &SqlitePool, command: TokenAdminCommand, json: bool) ->
                 println!("expires_at={expires_at}");
             })?;
         }
-        TokenAdminCommand::Revoke { token_hash } => {
+        EnrollTokenAdminCommand::Revoke { token_hash } => {
+            validate_enroll_token_hash_prefix(&token_hash)?;
+            let normalized = token_hash.to_ascii_lowercase();
             let res = sqlx::query("DELETE FROM enrollment_tokens WHERE token_hash LIKE $1")
-                .bind(format!("{token_hash}%"))
+                .bind(format!("{normalized}%"))
                 .execute(pool)
                 .await?;
             let out = serde_json::json!({ "revoked": res.rows_affected() });
@@ -1796,6 +2217,13 @@ async fn run_token(pool: &SqlitePool, command: TokenAdminCommand, json: bool) ->
                 println!("revoked {} token(s)", res.rows_affected())
             })?;
         }
+    }
+    Ok(())
+}
+
+fn validate_enroll_token_hash_prefix(token_hash: &str) -> Result<()> {
+    if !(8..=64).contains(&token_hash.len()) || !token_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("token_hash must be 8..=64 ASCII hexadecimal characters");
     }
     Ok(())
 }
@@ -1866,5 +2294,24 @@ mod tests {
         let h = hash_token(&token);
         assert_eq!(h.len(), 64);
         assert_eq!(h, hash_token(&token));
+    }
+
+    #[test]
+    fn parse_ttl_secs_rejects_overflow() {
+        assert_eq!(parse_ttl_secs("2d").unwrap(), 2 * 86_400);
+        assert_eq!(parse_ttl_secs("3h").unwrap(), 3 * 3_600);
+        assert_eq!(parse_ttl_secs("5m").unwrap(), 300);
+        assert!(parse_ttl_secs("9999999999999999d").is_err());
+        assert!(parse_ttl_secs("99999999999999999h").is_err());
+    }
+
+    #[test]
+    fn enroll_token_hash_prefix_validation() {
+        assert!(validate_enroll_token_hash_prefix("abcdef01").is_ok());
+        assert!(validate_enroll_token_hash_prefix(&"a".repeat(64)).is_ok());
+        assert!(validate_enroll_token_hash_prefix("abc").is_err());
+        assert!(validate_enroll_token_hash_prefix("abcdef01%").is_err());
+        assert!(validate_enroll_token_hash_prefix("abcdef01_").is_err());
+        assert!(validate_enroll_token_hash_prefix(&"a".repeat(65)).is_err());
     }
 }

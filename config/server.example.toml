@@ -1,0 +1,32 @@
+# Warp control plane server configuration template
+# Pass via `warp serve --config /etc/warp/server.toml` or `WARP_SERVER_CONFIG`
+# Generate deployment secrets with: `warp admin gen-key`
+# Generate PQ token keys with: `warp admin token keygen --alg hs512|mldsa65`
+
+database-url = "sqlite:///var/lib/warp/warp.db?mode=rwc"
+bind = "127.0.0.1:8080"
+internal-bind = "127.0.0.1:9090"
+admin-bind = "127.0.0.1:9091"
+
+[auth.token]
+# HS512 symmetric secret file (>= 64 raw bytes or base64url-no-pad encoded)
+hs512-secret-file = "/run/credentials/warp.service/token-hs512"
+# Optional FIPS 204 ML-DSA-65 private key (32-byte seed or 4032-byte key)
+# mldsa65-secret-file = "/run/credentials/warp.service/token-mldsa65"
+# Optional FIPS 204 ML-DSA-65 verify-only public key (1952 bytes)
+# mldsa65-pubkey-file = "/etc/warp/token-mldsa65.pub"
+# Optional legacy HS256 secret file (>= 32 bytes, verify-only)
+# hs256-secret-file = "/run/credentials/warp.service/token-hs256"
+issuer = "https://auth.servworks.dev/"
+audience = "warp"
+require-registered-jti = false
+
+[auth.proxy]
+# At least one trust anchor (trusted-proxies, trusted-unix-socket, or proxy-secret-file)
+# is required when [auth.proxy] is configured.
+trusted-proxies = ["127.0.0.1", "::1"]
+trusted-unix-socket = false
+# proxy-secret-file = "/run/credentials/warp.service/proxy-secret"
+header = "X-Forwarded-Preferred-Username"
+groups-header = "X-Forwarded-Groups"
+admin-group = "servworks_admins"

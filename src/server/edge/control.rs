@@ -13,6 +13,8 @@ use crate::server::edge::metrics::EdgeMetrics;
 use crate::server::edge::tcp::TcpMappingManager;
 use crate::server::edge::usage::UsageMeter;
 
+const TRAFFIC_LOG_QUEUE_CAPACITY: usize = 1024;
+
 #[derive(Clone)]
 pub struct ControlClient {
     base: String,
@@ -22,6 +24,7 @@ pub struct ControlClient {
     /// True only for Warp Cloud hosted edges (control tells us at register).
     metering_enabled: Arc<AtomicBool>,
     usage: UsageMeter,
+    traffic_tx: tokio::sync::mpsc::Sender<TrafficLogLine>,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,16 +124,32 @@ struct UsageIngestBody {
 impl ControlClient {
     pub fn new(base: String, token: String, metrics: EdgeMetrics) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
-        Ok(Self {
+        let (traffic_tx, mut traffic_rx) =
+            tokio::sync::mpsc::channel::<TrafficLogLine>(TRAFFIC_LOG_QUEUE_CAPACITY);
+        let client = Self {
             base: base.trim_end_matches('/').to_string(),
             http,
             token,
             metrics,
             metering_enabled: Arc::new(AtomicBool::new(false)),
             usage: UsageMeter::new(),
-        })
+            traffic_tx,
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let worker = client.clone();
+            handle.spawn(async move {
+                while let Some(line) = traffic_rx.recv().await {
+                    if let Err(e) = worker.post_traffic(vec![line]).await {
+                        worker.metrics.control_failure("traffic");
+                        tracing::debug!(?e, "traffic log post failed");
+                    }
+                }
+            });
+        }
+        Ok(client)
     }
 
     pub fn metering_enabled(&self) -> bool {
@@ -221,26 +240,21 @@ impl ControlClient {
         source_ip: Option<String>,
         bytes: Option<u64>,
     ) {
-        // Request audit logs are fine for all edges; byte billing is separate.
-        let client = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = client
-                .post_traffic(vec![TrafficLogLine {
-                    tunnel_id,
-                    method,
-                    path,
-                    status_code,
-                    latency_ms,
-                    source_ip,
-                    created_at: Some(jiff::Timestamp::now().to_string()),
-                    bytes: bytes.map(|b| b as i64),
-                }])
-                .await
-            {
-                client.metrics.control_failure("traffic");
-                tracing::debug!(?e, "traffic log post failed");
-            }
-        });
+        let line = TrafficLogLine {
+            tunnel_id,
+            method,
+            path,
+            status_code,
+            latency_ms,
+            source_ip,
+            created_at: Some(jiff::Timestamp::now().to_string()),
+            bytes: bytes.map(|b| b as i64),
+        };
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.traffic_tx.try_send(line)
+        {
+            self.metrics.control_failure("traffic_dropped");
+            tracing::debug!("traffic log queue full; dropping entry");
+        }
     }
 
     async fn post_traffic(&self, logs: Vec<TrafficLogLine>) -> anyhow::Result<()> {
@@ -361,6 +375,11 @@ pub fn spawn_heartbeat_loop(
                         );
                     }
                     auth.retain_subdomains(&keep);
+                    let evicted = registry.retain_subdomains(&keep);
+                    if evicted > 0 {
+                        tracing::info!(evicted, "evicted revoked tunnels from edge registry");
+                        metrics.set_active_tunnels(registry.active_count());
+                    }
                     tcp_mgr.reconcile(mappings, registry.clone(), metrics.clone());
                 }
                 Err(e) => {

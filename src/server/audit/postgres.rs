@@ -25,7 +25,7 @@ impl PostgresPgSink {
             return Ok(());
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = crate::server::control::db::begin_write(&self.pool).await?;
 
         let last: Option<(i64, String)> = sqlx::query_as(
             "SELECT sequence_number, entry_hash FROM audit_events \

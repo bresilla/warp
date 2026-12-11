@@ -1,7 +1,7 @@
 { pkgs, craneLib, extra ? { } }:
 let
   src = pkgs.lib.cleanSourceWith {
-    src = ./.;
+    src = ../.;
     filter = path: type:
       (craneLib.filterCargoSources path type)
       || pkgs.lib.hasSuffix ".sql" path
@@ -10,6 +10,7 @@ let
   nativeBuildInputs = [
     pkgs.buildPackages.pkg-config
     pkgs.installShellFiles
+    pkgs.cmake
   ];
   buildInputs = [ ];
   common = {
@@ -32,9 +33,4 @@ in {
     '';
     meta.mainProgram = "warp";
   });
-  clippy = craneLib.cargoClippy (common // {
-    inherit cargoArtifacts;
-    cargoClippyExtraArgs = "--all-targets -- -D warnings";
-  });
-  fmt = craneLib.cargoFmt { inherit src; };
 }

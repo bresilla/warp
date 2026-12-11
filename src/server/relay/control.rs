@@ -1,11 +1,12 @@
 //! Optional registration + heartbeat + cloud metering against the Warp control plane.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
@@ -64,6 +65,7 @@ struct UsageBody {
 impl ControlClient {
     pub fn new(base: String, token: String) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self {
@@ -148,7 +150,7 @@ impl ControlClient {
             return Ok(());
         }
         let drained: Vec<(String, u64)> = {
-            let mut guard = self.pending.lock().expect("usage meter poisoned");
+            let mut guard = self.pending.lock();
             guard.drain().filter(|(_, n)| *n > 0).collect()
         };
         if drained.is_empty() {

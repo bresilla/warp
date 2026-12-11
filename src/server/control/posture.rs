@@ -92,9 +92,20 @@ pub async fn handle_posture_report(
         .await?;
     }
 
+    const RESERVED_NAMESPACES: &[&str] = &["ip", "mdm", "idp", "control"];
     let collected_at_str = collected_at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     for (attr_key, value) in &attributes {
         let (namespace, key) = split_attribute_key(attr_key);
+        let ns_lower = namespace.to_ascii_lowercase();
+        if RESERVED_NAMESPACES.contains(&ns_lower.as_str()) {
+            tracing::warn!(
+                %endpoint_id,
+                %namespace,
+                %key,
+                "rejecting reserved posture namespace from agent report"
+            );
+            continue;
+        }
         let attr_id = Uuid::new_v4().to_string();
         let value_json = serde_json::to_string(value)?;
         sqlx::query(
@@ -104,7 +115,8 @@ pub async fn handle_posture_report(
              ON CONFLICT (endpoint_id, namespace, key) DO UPDATE SET \
                value = EXCLUDED.value, \
                collected_at = EXCLUDED.collected_at, \
-               source = EXCLUDED.source",
+               source = EXCLUDED.source \
+             WHERE posture_attributes.source = 'agent'",
         )
         .bind(&attr_id)
         .bind(endpoint_id)

@@ -1,16 +1,22 @@
 //! Bootstrap commands via the Local API (`warpd` must be running).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::server::common::local_api::{
     AuthLoginRequest, DeviceExpiryRequest, DeviceLabelDeleteRequest, DeviceLabelRequest,
     DeviceTagAddRequest, DeviceTagRemoveRequest, LocalEnrollRequest,
 };
-use anyhow::Context;
-use clap::Args;
+use anyhow::{Context, bail};
+use clap::{Args, Subcommand};
 
 use crate::client::api::WarpClient;
 use crate::client::cli::cmds::ipc_or_err;
+use crate::client::cli::server_config::{
+    ClientContext, resolve_direct_login_token, run_ssh_key_add, run_ssh_key_list,
+    run_ssh_key_revoke, run_ssh_login, run_use_server, run_web_login, run_whoami,
+    save_server_login, validate_server_url,
+};
 
 #[derive(Args, Debug)]
 pub struct EnrollArgs {
@@ -52,10 +58,80 @@ pub struct ResetArgs {
 
 #[derive(Args, Debug)]
 pub struct LoginArgs {
+    /// Server profile name in client config
+    pub name: Option<String>,
+    /// Control plane base URL (https://... or loopback http://...)
+    pub url: Option<String>,
+    /// Direct token or '-' to read from stdin
+    pub token: Option<String>,
+    /// Authenticate via browser redirect exchange
+    #[arg(long, conflicts_with = "ssh")]
+    pub web: bool,
+    /// Authenticate via registered OpenSSH key challenge
+    #[arg(long, conflicts_with = "web")]
+    pub ssh: bool,
+    /// SSH private key path for --ssh login
+    #[arg(long, requires = "ssh")]
+    pub identity: Option<PathBuf>,
+    /// Optional username hint for --ssh challenge
+    #[arg(long, requires = "ssh")]
+    pub username: Option<String>,
+    /// Allow plain http:// for non-loopback servers
+    #[arg(long)]
+    pub insecure_http: bool,
+    /// Set this server as default_server in config
+    #[arg(long)]
+    pub set_default: bool,
+    /// Client config file override
+    #[arg(short = 'f', long = "config")]
+    pub config: Option<PathBuf>,
+    /// Legacy external management-server device-code login via local daemon
+    #[arg(long)]
+    pub device_flow: bool,
+    /// Legacy management URL (implies --device-flow when name/url omitted)
     #[arg(long, env = "MANAGEMENT_URL")]
     pub management_url: Option<String>,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct UseArgs {
+    /// Configured server name to set as default
+    pub name: String,
+    #[arg(short = 'f', long = "config")]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct WhoamiArgs {
+    #[arg(long)]
+    pub json: bool,
+    #[arg(short = 'f', long = "config")]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct SshKeyArgs {
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[arg(short = 'f', long = "config", global = true)]
+    pub config: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: SshKeyCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SshKeyCommand {
+    /// Register an OpenSSH public key (path or '-' for stdin)
+    Add { name: String, pubkey_path: String },
+    /// List registered OpenSSH keys
+    List {
+        #[arg(long)]
+        subject: Option<String>,
+    },
+    /// Revoke a registered OpenSSH key by ID
+    Revoke { id: String },
 }
 
 #[derive(Args, Debug)]
@@ -170,14 +246,105 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
     Ok(())
 }
 
-pub async fn run_login(args: LoginArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
-    let client = ipc_or_err(state_dir.or(args.state_dir.as_deref())).await?;
-    let body = AuthLoginRequest {
-        management_url: args.management_url,
+pub async fn run_login(
+    args: LoginArgs,
+    state_dir: Option<&str>,
+    mut ctx: ClientContext,
+) -> anyhow::Result<()> {
+    if args.config.is_some() {
+        ctx.config_path = args.config.clone();
+    }
+
+    if args.device_flow
+        || (args.name.is_none() && args.url.is_none() && args.management_url.is_some())
+    {
+        let client = ipc_or_err(state_dir.or(args.state_dir.as_deref())).await?;
+        let body = AuthLoginRequest {
+            management_url: args.management_url,
+        };
+        let resp = client.auth_login(&body).await?;
+        println!("{}", resp.message);
+        return Ok(());
+    }
+
+    let name = args
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("missing <name>: usage `warp login <name> <url> [token|-|--web|--ssh]`")?;
+    let raw_url = args
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("missing <url>: usage `warp login <name> <url> [token|-|--web|--ssh]`")?;
+    let url = validate_server_url(raw_url, args.insecure_http)?;
+
+    let token = if args.web {
+        if args.token.is_some() {
+            bail!("cannot combine positional token with --web");
+        }
+        let minted = run_web_login(&url).await?;
+        eprintln!(
+            "authenticated as {} via web exchange ({})",
+            minted.sub, minted.alg
+        );
+        Some(minted.token)
+    } else if args.ssh {
+        if args.token.is_some() {
+            bail!("cannot combine positional token with --ssh");
+        }
+        let minted =
+            run_ssh_login(&url, args.identity.as_deref(), args.username.as_deref()).await?;
+        eprintln!(
+            "authenticated as {} via SSH signature ({})",
+            minted.sub, minted.alg
+        );
+        Some(minted.token)
+    } else {
+        resolve_direct_login_token(args.token.as_deref())?
     };
-    let resp = client.auth_login(&body).await?;
-    println!("{}", resp.message);
+
+    let saved = save_server_login(
+        &ctx,
+        name,
+        &url,
+        token,
+        args.insecure_http,
+        args.set_default,
+    )?;
+    println!("saved server {name} ({url}) to {}", saved.display());
     Ok(())
+}
+
+pub fn run_use(args: UseArgs, mut ctx: ClientContext) -> anyhow::Result<()> {
+    if args.config.is_some() {
+        ctx.config_path = args.config;
+    }
+    run_use_server(&ctx, &args.name)
+}
+
+pub async fn run_whoami_cmd(args: WhoamiArgs, mut ctx: ClientContext) -> anyhow::Result<()> {
+    if args.config.is_some() {
+        ctx.config_path = args.config;
+    }
+    run_whoami(&ctx, args.json).await
+}
+
+pub async fn run_ssh_key(args: SshKeyArgs, mut ctx: ClientContext) -> anyhow::Result<()> {
+    if args.config.is_some() {
+        ctx.config_path = args.config;
+    }
+    match args.command {
+        SshKeyCommand::Add { name, pubkey_path } => {
+            run_ssh_key_add(&ctx, &name, &pubkey_path, args.json).await
+        }
+        SshKeyCommand::List { subject } => {
+            run_ssh_key_list(&ctx, subject.as_deref(), args.json).await
+        }
+        SshKeyCommand::Revoke { id } => run_ssh_key_revoke(&ctx, &id, args.json).await,
+    }
 }
 
 pub async fn run_logout(args: LogoutArgs, state_dir: Option<&str>) -> anyhow::Result<()> {

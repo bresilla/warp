@@ -80,8 +80,8 @@ fn default_device_type() -> String {
     "sdk".into()
 }
 
-pub async fn serve(bind: &str, state: AdminState) -> anyhow::Result<()> {
-    let router = Router::new()
+pub fn admin_router(state: AdminState) -> Router {
+    Router::new()
         .route("/internal/v1/health", get(health_handler))
         .route("/internal/v1/ready", get(ready_handler))
         .route(
@@ -122,7 +122,11 @@ pub async fn serve(bind: &str, state: AdminState) -> anyhow::Result<()> {
             get(posture_attributes_handler),
         )
         .route("/internal/v1/audit/ingest", post(audit_ingest_handler))
-        .with_state(Arc::new(state));
+        .with_state(Arc::new(state))
+}
+
+pub async fn serve(bind: &str, state: AdminState) -> anyhow::Result<()> {
+    let router = admin_router(state);
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "admin API listening");
@@ -222,7 +226,7 @@ async fn register_device_handler(
     req: Request<axum::body::Body>,
 ) -> Response {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
         Ok(b) => b,
@@ -304,7 +308,7 @@ async fn open_tunnel_handler(
     req: Request<axum::body::Body>,
 ) -> Response {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
         Ok(b) => b,
@@ -347,7 +351,7 @@ async fn stop_tunnel_handler(
     req: Request<axum::body::Body>,
 ) -> Response {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
         Ok(b) => b,
@@ -411,7 +415,7 @@ async fn start_serve_handler(
     req: Request<axum::body::Body>,
 ) -> Response {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
         Ok(b) => b,
@@ -455,7 +459,7 @@ async fn stop_serve_handler(
     req: Request<axum::body::Body>,
 ) -> Response {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
         Ok(b) => b,
@@ -500,7 +504,7 @@ async fn kill_ssh_session_handler(
     req: Request<axum::body::Body>,
 ) -> Response {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
         Ok(b) => b,
@@ -649,7 +653,7 @@ async fn parse_admin_json<T: serde::de::DeserializeOwned>(
     req: Request<axum::body::Body>,
 ) -> Result<(T, Arc<AdminState>), Box<Response>> {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
@@ -719,7 +723,7 @@ async fn audit_ingest_handler(
     req: Request<axum::body::Body>,
 ) -> Response {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = match axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await {
         Ok(b) => b,
@@ -753,12 +757,20 @@ async fn audit_ingest_handler(
     StatusCode::ACCEPTED.into_response()
 }
 
+fn request_path_and_query(req: &Request<axum::body::Body>) -> String {
+    req.uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| req.uri().path())
+        .to_string()
+}
+
 async fn verify_service(
     state: &AdminState,
     req: Request<axum::body::Body>,
 ) -> Result<(), Box<Response>> {
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = request_path_and_query(&req);
     let headers = req.headers().clone();
     let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await

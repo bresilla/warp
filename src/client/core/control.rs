@@ -208,12 +208,25 @@ impl UnauthedClient {
         Ok(Self { endpoint, http })
     }
 
-    pub async fn enroll(&self, req: EnrollRequest) -> anyhow::Result<EnrollResponse> {
+    pub async fn enroll(
+        &self,
+        signing_key: &SigningKey,
+        req: EnrollRequest,
+    ) -> anyhow::Result<EnrollResponse> {
+        let path = "/v1/enroll";
         let url = self.endpoint.url("v1/enroll")?;
+        let json = serde_json::to_vec(&req)?;
+        let ts = Timestamp::now().as_second();
+        let endpoint_id = hex::encode(signing_key.verifying_key().to_bytes());
+        let sig = signing::sign(signing_key, "POST", path, ts, &json);
         let resp = self
             .http
             .post(url.clone())
-            .json(&req)
+            .header(HDR_ENDPOINT_ID, HeaderValue::from_str(&endpoint_id)?)
+            .header(HDR_TIMESTAMP, HeaderValue::from_str(&ts.to_string())?)
+            .header(HDR_SIGNATURE, HeaderValue::from_str(&sig)?)
+            .header("content-type", "application/json")
+            .body(json)
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
@@ -227,13 +240,23 @@ impl UnauthedClient {
 
     pub async fn enroll_status(
         &self,
+        signing_key: &SigningKey,
         req: crate::server::common::EnrollStatusRequest,
     ) -> anyhow::Result<crate::server::common::EnrollStatusResponse> {
+        let path = "/v1/enroll/status";
         let url = self.endpoint.url("v1/enroll/status")?;
+        let json = serde_json::to_vec(&req)?;
+        let ts = Timestamp::now().as_second();
+        let endpoint_id = hex::encode(signing_key.verifying_key().to_bytes());
+        let sig = signing::sign(signing_key, "POST", path, ts, &json);
         let resp = self
             .http
             .post(url.clone())
-            .json(&req)
+            .header(HDR_ENDPOINT_ID, HeaderValue::from_str(&endpoint_id)?)
+            .header(HDR_TIMESTAMP, HeaderValue::from_str(&ts.to_string())?)
+            .header(HDR_SIGNATURE, HeaderValue::from_str(&sig)?)
+            .header("content-type", "application/json")
+            .body(json)
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;

@@ -1,6 +1,6 @@
 # Installation & Deployment
 
-Warp is packaged as a Nix flake with Crane-cached Rust builds and a ready-to-use NixOS module (`nixos/warp.nix`). It can also be built directly with standard Cargo toolchains.
+Warp is packaged as a Nix flake with Crane-cached Rust builds and a ready-to-use NixOS module (`nix/module.nix`). It can also be built directly with standard Cargo toolchains.
 
 ## Supported Targets
 
@@ -8,8 +8,6 @@ The Nix flake defines packages, checks, and dev shells for:
 
 - `x86_64-linux`
 - `aarch64-linux`
-- `x86_64-darwin`
-- `aarch64-darwin`
 
 ## Local Build Without Nix
 

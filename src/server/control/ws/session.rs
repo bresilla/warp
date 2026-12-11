@@ -73,7 +73,7 @@ pub async fn run_ws(
     let hub = state.ws_hub.clone();
     let ep_for_cleanup = endpoint_id.clone();
 
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let Ok(txt) = serde_json::to_string(&msg) else {
                 continue;
@@ -88,7 +88,7 @@ pub async fn run_ws(
     let pool = state.pool.clone();
     let ep = endpoint_id.clone();
     let posture_state = state.clone();
-    let recv_task = tokio::spawn(async move {
+    let mut recv_task = tokio::spawn(async move {
         let mut last_heartbeat = Instant::now();
         let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
         idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -495,10 +495,11 @@ pub async fn run_ws(
                                 if let Err(e) = sqlx::query(
                                     "UPDATE ssh_sessions SET recorded = 1, \
                                      duration_ms = COALESCE($2, duration_ms) \
-                                     WHERE id = $1",
+                                     WHERE id = $1 AND lower(dst_endpoint_id) = lower($3)",
                                 )
                                 .bind(&session_id)
                                 .bind(duration_ms.map(|v| v as i32))
+                                .bind(&ep)
                                 .execute(&pool)
                                 .await
                                 {
@@ -519,6 +520,15 @@ pub async fn run_ws(
                                 status,
                                 message,
                             } => {
+                                if !sender_endpoint_id.eq_ignore_ascii_case(&ep) {
+                                    tracing::warn!(
+                                        %transfer_id,
+                                        %ep,
+                                        claimed_sender = %sender_endpoint_id,
+                                        "rejecting TransferOffer with mismatched sender_endpoint_id"
+                                    );
+                                    continue;
+                                }
                                 let status = if status.is_empty() {
                                     "offered".to_string()
                                 } else {
@@ -532,7 +542,7 @@ pub async fn run_ws(
                                      WHERE d.endpoint_id = $1 \
                                      LIMIT 1",
                                 )
-                                .bind(&sender_endpoint_id)
+                                .bind(&ep)
                                 .fetch_optional(&pool)
                                 .await;
 
@@ -548,12 +558,13 @@ pub async fn run_ws(
                                              ON CONFLICT (id) DO UPDATE SET \
                                                status = EXCLUDED.status, \
                                                receiver_endpoint_id = COALESCE(EXCLUDED.receiver_endpoint_id, file_transfers.receiver_endpoint_id), \
-                                               message = COALESCE(EXCLUDED.message, file_transfers.message)",
+                                               message = COALESCE(EXCLUDED.message, file_transfers.message) \
+                                             WHERE lower(file_transfers.sender_endpoint_id) = lower(EXCLUDED.sender_endpoint_id)",
                                         )
                                         .bind(&transfer_id)
                                         .bind(&org_id)
                                         .bind(&network_id)
-                                        .bind(&sender_endpoint_id)
+                                        .bind(&ep)
                                         .bind(&receiver_endpoint_id)
                                         .bind(&file_name)
                                         .bind(size as i64)
@@ -568,7 +579,7 @@ pub async fn run_ws(
                                         }
                                     }
                                     Ok(None) => {
-                                        tracing::warn!(%transfer_id, %sender_endpoint_id, "TransferOffer matched no active device/membership");
+                                        tracing::warn!(%transfer_id, %ep, "TransferOffer matched no active device/membership");
                                     }
                                     Err(e) => {
                                         tracing::warn!(?e, %transfer_id, "TransferOffer lookup failed");
@@ -586,11 +597,14 @@ pub async fn run_ws(
                                      SET status = 'transferring', \
                                          progress_pct = $2, \
                                          bytes_transferred = $3 \
-                                     WHERE id = $1",
+                                     WHERE id = $1 \
+                                       AND (lower(sender_endpoint_id) = lower($4) \
+                                            OR lower(receiver_endpoint_id) = lower($4))",
                                 )
                                 .bind(&transfer_id)
                                 .bind(percent.round() as i32)
                                 .bind(bytes_transferred as i64)
+                                .bind(&ep)
                                 .execute(&pool)
                                 .await
                                 {
@@ -607,11 +621,14 @@ pub async fn run_ws(
                                     "UPDATE file_transfers \
                                      SET status = 'completed', progress_pct = 100, \
                                          inbox_path = $2, completed_at = $3 \
-                                     WHERE id = $1",
+                                     WHERE id = $1 \
+                                       AND (lower(sender_endpoint_id) = lower($4) \
+                                            OR lower(receiver_endpoint_id) = lower($4))",
                                 )
                                 .bind(&transfer_id)
                                 .bind(&inbox_path)
                                 .bind(&now)
+                                .bind(&ep)
                                 .execute(&pool)
                                 .await
                                 {
@@ -628,12 +645,15 @@ pub async fn run_ws(
                                 if let Err(e) = sqlx::query(
                                     "UPDATE file_transfers \
                                      SET status = $2, error = $3, completed_at = $4 \
-                                     WHERE id = $1",
+                                     WHERE id = $1 \
+                                       AND (lower(sender_endpoint_id) = lower($5) \
+                                            OR lower(receiver_endpoint_id) = lower($5))",
                                 )
                                 .bind(&transfer_id)
                                 .bind(status)
                                 .bind(&error)
                                 .bind(&now)
+                                .bind(&ep)
                                 .execute(&pool)
                                 .await
                                 {
@@ -700,8 +720,12 @@ pub async fn run_ws(
     });
 
     tokio::select! {
-        _ = send_task => {},
-        _ = recv_task => {},
+        _ = &mut send_task => {
+            recv_task.abort();
+        }
+        _ = &mut recv_task => {
+            send_task.abort();
+        }
     }
 
     hub.unregister(&ep_for_cleanup, &organization_id, &network_ids);

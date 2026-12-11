@@ -35,6 +35,9 @@ pub trait AgentTransport: Send + Sync {
         target_port: u16,
         target_ip: Option<String>,
     ) -> anyhow::Result<AgentStream>;
+
+    /// Close the underlying agent transport connection.
+    fn close(&self, reason: &str);
 }
 
 /// QUIC reverse-tunnel transport over an iroh connection.
@@ -72,5 +75,9 @@ impl AgentTransport for QuicAgentTransport {
             )
             .await?;
         Ok(stream)
+    }
+
+    fn close(&self, reason: &str) {
+        self.conn.close(0u32.into(), reason.as_bytes());
     }
 }

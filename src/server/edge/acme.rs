@@ -277,13 +277,29 @@ fn spawn_challenge_http(bind: SocketAddr, challenges: ChallengeMap) {
     });
 }
 
+const MAX_ACME_REQ_BYTES: usize = 4096;
+const ACME_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn handle_challenge_conn(
     mut stream: TcpStream,
     challenges: ChallengeMap,
 ) -> anyhow::Result<()> {
-    let mut buf = vec![0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    buf.truncate(n);
+    let deadline = tokio::time::Instant::now() + ACME_READ_TIMEOUT;
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    while buf.len() < MAX_ACME_REQ_BYTES {
+        let to_read = (MAX_ACME_REQ_BYTES - buf.len()).min(chunk.len());
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk[..to_read]))
+            .await
+            .context("ACME HTTP-01 read timeout")??;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
     let req = String::from_utf8_lossy(&buf);
     let path = req
         .lines()

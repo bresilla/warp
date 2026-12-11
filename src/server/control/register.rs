@@ -23,6 +23,14 @@ pub struct RegisterDeviceParams {
     pub enrollment_token_hash: Option<String>,
 }
 
+fn internal_db_err(ctx: &str, e: impl std::fmt::Display) -> (axum::http::StatusCode, String) {
+    tracing::error!(error = %e, context = ctx, "internal error in register_device");
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "internal server error".into(),
+    )
+}
+
 pub async fn register_device(
     pool: &SqlitePool,
     policy_key: &SigningKey,
@@ -51,12 +59,9 @@ pub async fn register_device(
     let now = db::now_rfc3339();
     let network_id_str = params.network_id.to_string();
 
-    let mut tx = pool.begin().await.map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("db: {e}"),
-        )
-    })?;
+    let mut tx = db::begin_write(pool)
+        .await
+        .map_err(|e| internal_db_err("begin_write", e))?;
 
     if let Some(token_hash) = params.enrollment_token_hash.as_deref() {
         let consumed = sqlx::query(
@@ -69,12 +74,7 @@ pub async fn register_device(
         .bind(&now)
         .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
+        .map_err(|e| internal_db_err("consume_enrollment_token", e))?;
 
         if consumed.rows_affected() != 1 {
             return Err((
@@ -91,12 +91,7 @@ pub async fn register_device(
     .bind(&params.organization_id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("db: {e}"),
-        )
-    })?;
+    .map_err(|e| internal_db_err("lookup_network", e))?;
 
     if network_row.is_none() {
         return Err((
@@ -110,12 +105,7 @@ pub async fn register_device(
             .bind(&params.endpoint_id)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| {
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("db: {e}"),
-                )
-            })?;
+            .map_err(|e| internal_db_err("lookup_device", e))?;
 
     let existing_org = existing_device.as_ref().map(|(org, _)| org.clone());
     if let Some(ref org) = existing_org
@@ -127,6 +117,33 @@ pub async fn register_device(
         ));
     }
 
+    let existing_membership_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM network_memberships WHERE endpoint_id = $1 AND network_id = $2",
+    )
+    .bind(&params.endpoint_id)
+    .bind(&network_id_str)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| internal_db_err("lookup_membership", e))?;
+
+    let has_active_membership: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM network_memberships WHERE endpoint_id = $1 AND status = 'active')",
+    )
+    .bind(&params.endpoint_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| internal_db_err("lookup_active_membership", e))?;
+
+    if params.membership_status == "pending"
+        && existing_membership_status.as_deref() == Some("active")
+    {
+        return Err((
+            axum::http::StatusCode::CONFLICT,
+            "device is already active in this network".into(),
+        ));
+    }
+    let preserve_active_device = params.membership_status == "pending" && has_active_membership;
+
     if false && existing_org.is_none() {
         let plan_row: Option<(String, Option<i32>)> = sqlx::query_as(
             "SELECT plan, seats FROM subscription \
@@ -137,12 +154,7 @@ pub async fn register_device(
         .bind(&params.organization_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
+        .map_err(|e| internal_db_err("lookup_subscription", e))?;
 
         let resource_limit: i64 = match plan_row.as_ref() {
             Some((plan, seats)) => match plan.as_str() {
@@ -167,12 +179,7 @@ pub async fn register_device(
                     .bind(&params.organization_id)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(|e| {
-                        (
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("db: {e}"),
-                        )
-                    })?;
+                    .map_err(|e| internal_db_err("count_devices", e))?;
 
             if device_count >= resource_limit {
                 return Err((
@@ -213,61 +220,50 @@ pub async fn register_device(
         existing_device.as_ref().map(|(_, raw)| raw.as_str()),
         initial_metadata,
     );
-    let merged_metadata_str = serde_json::to_string(&merged_metadata).map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("json: {e}"),
-        )
-    })?;
+    let merged_metadata_str = serde_json::to_string(&merged_metadata)
+        .map_err(|e| internal_db_err("serialize_metadata", e))?;
 
     let labels_json = crate::server::control::device_labels::labels_to_json(
         &params.labels.clone().unwrap_or_default(),
     );
-    let labels_str = serde_json::to_string(&labels_json).map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("json: {e}"),
-        )
-    })?;
+    let labels_str =
+        serde_json::to_string(&labels_json).map_err(|e| internal_db_err("serialize_labels", e))?;
 
-    sqlx::query(
-        "INSERT INTO devices (endpoint_id, organization_id, tenant_ipv6, type, name, metadata, labels, inactivity_ttl, expired_at, first_seen, last_seen) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $9) \
-         ON CONFLICT (endpoint_id) DO UPDATE \
-         SET metadata = EXCLUDED.metadata, \
-             type = EXCLUDED.type, \
-             name = EXCLUDED.name, \
-             labels = CASE \
-               WHEN EXCLUDED.labels = '{}' THEN devices.labels \
-               ELSE EXCLUDED.labels \
-             END, \
-             inactivity_ttl = CASE \
-               WHEN EXCLUDED.inactivity_ttl IS NOT NULL THEN EXCLUDED.inactivity_ttl \
-               ELSE devices.inactivity_ttl \
-             END, \
-             expired_at = CASE \
-               WHEN EXCLUDED.inactivity_ttl IS NOT NULL THEN NULL \
-               ELSE devices.expired_at \
-             END, \
-             last_seen = EXCLUDED.last_seen",
-    )
-    .bind(&params.endpoint_id)
-    .bind(&params.organization_id)
-    .bind(crate::server::control::pg_inet::pg_ipv6_host(tenant_ipv6))
-    .bind(&params.device_type)
-    .bind(&params.hostname)
-    .bind(&merged_metadata_str)
-    .bind(&labels_str)
-    .bind(params.expires_in)
-    .bind(&now)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("db: {e}"),
+    if !preserve_active_device {
+        sqlx::query(
+            "INSERT INTO devices (endpoint_id, organization_id, tenant_ipv6, type, name, metadata, labels, inactivity_ttl, expired_at, first_seen, last_seen) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $9) \
+             ON CONFLICT (endpoint_id) DO UPDATE \
+             SET metadata = EXCLUDED.metadata, \
+                 type = EXCLUDED.type, \
+                 name = EXCLUDED.name, \
+                 labels = CASE \
+                   WHEN EXCLUDED.labels = '{}' THEN devices.labels \
+                   ELSE EXCLUDED.labels \
+                 END, \
+                 inactivity_ttl = CASE \
+                   WHEN EXCLUDED.inactivity_ttl IS NOT NULL THEN EXCLUDED.inactivity_ttl \
+                   ELSE devices.inactivity_ttl \
+                 END, \
+                 expired_at = CASE \
+                   WHEN EXCLUDED.inactivity_ttl IS NOT NULL THEN NULL \
+                   ELSE devices.expired_at \
+                 END, \
+                 last_seen = EXCLUDED.last_seen",
         )
-    })?;
+        .bind(&params.endpoint_id)
+        .bind(&params.organization_id)
+        .bind(crate::server::control::pg_inet::pg_ipv6_host(tenant_ipv6))
+        .bind(&params.device_type)
+        .bind(&params.hostname)
+        .bind(&merged_metadata_str)
+        .bind(&labels_str)
+        .bind(params.expires_in)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal_db_err("upsert_device", e))?;
+    }
 
     // Active always wins (token enroll can approve a pending machine).
     // Pending never downgrades an already-active membership.
@@ -289,12 +285,7 @@ pub async fn register_device(
     .bind(&now)
     .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("db: {e}"),
-        )
-    })?;
+    .map_err(|e| internal_db_err("upsert_membership", e))?;
 
     let (final_status,): (String,) = sqlx::query_as(
         "SELECT status FROM network_memberships WHERE endpoint_id = $1 AND network_id = $2",
@@ -303,70 +294,37 @@ pub async fn register_device(
     .bind(&network_id_str)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("db: {e}"),
-        )
-    })?;
+    .map_err(|e| internal_db_err("select_final_status", e))?;
 
     sqlx::query("UPDATE organization SET snapshot_version = snapshot_version + 1 WHERE id = $1")
         .bind(&params.organization_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
+        .map_err(|e| internal_db_err("bump_org_version", e))?;
 
     sqlx::query("UPDATE networks SET version = version + 1 WHERE id = $1")
         .bind(&network_id_str)
         .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
+        .map_err(|e| internal_db_err("bump_network_version", e))?;
 
     let (network_name,): (String,) = sqlx::query_as("SELECT name FROM networks WHERE id = $1")
         .bind(&network_id_str)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
+        .map_err(|e| internal_db_err("select_network_name", e))?;
 
-    tx.commit().await.map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("db: {e}"),
-        )
-    })?;
+    tx.commit()
+        .await
+        .map_err(|e| internal_db_err("commit_register_device", e))?;
 
     crate::server::control::pg_notify::emit_org_changed(pool, &params.organization_id)
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
+        .map_err(|e| internal_db_err("emit_org_changed", e))?;
 
     crate::server::control::pg_notify::emit_network_changed(pool, params.network_id)
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("db: {e}"),
-            )
-        })?;
+        .map_err(|e| internal_db_err("emit_network_changed", e))?;
 
     if let Some(ip) = params.public_ip {
         let _ =
@@ -383,19 +341,14 @@ pub async fn register_device(
         })
     });
 
-    let snap = if final_status == "active" {
+    let snap = if params.membership_status == "active" && final_status == "active" {
         crate::server::control::snapshot::build_endpoint_snapshot(
             pool,
             policy_key,
             &params.endpoint_id,
         )
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("snapshot: {e}"),
-            )
-        })?
+        .map_err(|e| internal_db_err("build_endpoint_snapshot", e))?
     } else {
         empty_pending_snapshot()
     };
@@ -421,25 +374,27 @@ pub async fn register_device(
         None,
     );
 
-    let pool_bg = pool.clone();
-    let endpoint_id = params.endpoint_id.clone();
-    let hostname = params.hostname.clone();
-    let agent_version = params.agent_version.clone();
-    let os = params.os.clone();
-    tokio::spawn(async move {
-        if let Err(e) = crate::server::control::device_metadata::merge_device_metadata(
-            &pool_bg,
-            &endpoint_id,
-            &hostname,
-            &agent_version,
-            &os,
-            metadata,
-        )
-        .await
-        {
-            tracing::warn!(endpoint_id = %endpoint_id, error = %e, "metadata update failed");
-        }
-    });
+    if !preserve_active_device {
+        let pool_bg = pool.clone();
+        let endpoint_id = params.endpoint_id.clone();
+        let hostname = params.hostname.clone();
+        let agent_version = params.agent_version.clone();
+        let os = params.os.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::server::control::device_metadata::merge_device_metadata(
+                &pool_bg,
+                &endpoint_id,
+                &hostname,
+                &agent_version,
+                &os,
+                metadata,
+            )
+            .await
+            {
+                tracing::warn!(endpoint_id = %endpoint_id, error = %e, "metadata update failed");
+            }
+        });
+    }
 
     Ok(EnrollResponse {
         organization_id: params.organization_id,

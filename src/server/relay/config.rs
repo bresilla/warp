@@ -4,7 +4,7 @@
 //! TOML files can be reused. Warp-specific flags (control plane, region, etc.)
 //! live on the CLI in `main.rs`.
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +18,9 @@ use iroh_relay::server::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::{Choice, ConstantTimeEq};
+use zeroize::Zeroizing;
 
 /// Default HTTP port in `--dev` mode (matches upstream iroh-relay).
 pub const DEV_MODE_HTTP_PORT: u16 = 3340;
@@ -95,7 +98,7 @@ pub struct ResolvedConfig {
     pub metrics_bind_addr: Option<SocketAddr>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
-    pub access_token: Option<String>,
+    pub access_tokens: Option<Vec<String>>,
     pub key_cache_capacity: Option<usize>,
     pub enable_relay: bool,
     pub dev: bool,
@@ -115,7 +118,7 @@ impl FileConfig {
 
     pub fn metrics_bind_addr(&self) -> SocketAddr {
         self.metrics_bind_addr
-            .unwrap_or_else(|| SocketAddr::new(self.http_bind_addr().ip(), DEFAULT_METRICS_PORT))
+            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_METRICS_PORT)))
     }
 }
 
@@ -157,6 +160,12 @@ pub fn resolve(file: FileConfig, cli: CliOverrides) -> anyhow::Result<ResolvedCo
 
     let enable_qad = cli.enable_qad || file.enable_quic_addr_discovery;
 
+    if let Some(tls) = &file.tls
+        && tls.cert_mode == CertMode::Reloading
+    {
+        bail!("cert_mode = \"Reloading\" is not yet supported; use cert_mode = \"Manual\"");
+    }
+
     let (tls_cert, tls_key, https_bind, quic_bind) = if let Some(tls) = &file.tls {
         let cert = cli.tls_cert.clone().unwrap_or_else(|| tls.cert_path());
         let key = cli.tls_key.clone().unwrap_or_else(|| tls.key_path());
@@ -177,8 +186,12 @@ pub fn resolve(file: FileConfig, cli: CliOverrides) -> anyhow::Result<ResolvedCo
             .unwrap_or_else(|| SocketAddr::new(http.ip(), DEFAULT_HTTPS_PORT));
         let quic = SocketAddr::new(https.ip(), DEFAULT_RELAY_QUIC_PORT);
         (Some(cert), Some(key), Some(https), Some(quic))
+    } else if cli.https_bind.is_some() {
+        bail!(
+            "--https-bind requires TLS certificates (--tls-cert/--tls-key or config [tls] section)"
+        );
     } else {
-        (None, None, cli.https_bind, None)
+        (None, None, None, None)
     };
 
     let metrics = if let Some(addr) = cli.metrics_bind {
@@ -189,10 +202,25 @@ pub fn resolve(file: FileConfig, cli: CliOverrides) -> anyhow::Result<ResolvedCo
         None
     };
 
-    let access_token = cli.access_token.or_else(|| match file.access {
-        AccessConfig::SharedToken(tokens) => tokens.into_iter().next(),
-        AccessConfig::Everyone => None,
-    });
+    let access_tokens = if let Some(cli_tok) = cli.access_token {
+        if cli_tok.is_empty() {
+            bail!("access token must not be empty");
+        }
+        Some(vec![cli_tok])
+    } else {
+        match file.access {
+            AccessConfig::SharedToken(tokens) => {
+                if tokens.is_empty() {
+                    bail!("access.shared_token must contain at least one token");
+                }
+                if tokens.iter().any(|t| t.is_empty()) {
+                    bail!("access.shared_token must not contain empty tokens");
+                }
+                Some(tokens)
+            }
+            AccessConfig::Everyone => None,
+        }
+    };
 
     if enable_qad && tls_cert.is_none() && !cli.dev {
         bail!("TLS (--tls-cert/--tls-key or config tls section) is required when QAD is enabled");
@@ -206,7 +234,7 @@ pub fn resolve(file: FileConfig, cli: CliOverrides) -> anyhow::Result<ResolvedCo
         metrics_bind_addr: metrics,
         tls_cert,
         tls_key,
-        access_token,
+        access_tokens,
         key_cache_capacity: file.key_cache_capacity,
         enable_relay: file.enable_relay,
         dev: cli.dev,
@@ -241,7 +269,7 @@ fn rustls_server_config(
     key: PrivateKeyDer<'static>,
 ) -> anyhow::Result<rustls::ServerConfig> {
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .context("rustls protocol versions")?
@@ -252,12 +280,38 @@ fn rustls_server_config(
 }
 
 #[derive(Debug)]
-struct SharedTokenAccess(Vec<String>);
+struct SharedTokenAccess(Vec<Zeroizing<[u8; 32]>>);
+
+impl SharedTokenAccess {
+    fn from_tokens(tokens: &[String]) -> anyhow::Result<Self> {
+        if tokens.is_empty() {
+            bail!("access tokens must not be empty");
+        }
+        let mut digests = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            if token.is_empty() {
+                bail!("access token must not be empty");
+            }
+            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            digests.push(Zeroizing::new(digest));
+        }
+        Ok(Self(digests))
+    }
+
+    fn verify_token(&self, token: &str) -> bool {
+        let got: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let mut matched = Choice::from(0u8);
+        for expected in &self.0 {
+            matched |= expected.as_slice().ct_eq(&got);
+        }
+        bool::from(matched)
+    }
+}
 
 impl AccessControl for SharedTokenAccess {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         match request.auth_token() {
-            Some(token) if self.0.iter().any(|t| t.as_str() == token) => Access::Allow,
+            Some(token) if self.verify_token(&token) => Access::Allow,
             _ => Access::Deny { reason: None },
         }
     }
@@ -280,16 +334,13 @@ fn self_signed_server_config() -> anyhow::Result<rustls::ServerConfig> {
 /// Construct the iroh-relay [`ServerConfig`] and spawn-ready access mode label.
 pub async fn build_server_config(cfg: &ResolvedConfig) -> anyhow::Result<(ServerConfig, String)> {
     let access: Arc<dyn iroh_relay::server::DynAccessControl> =
-        if let Some(ref token) = cfg.access_token {
-            if token.is_empty() {
-                bail!("access token must not be empty");
-            }
-            Arc::new(SharedTokenAccess(vec![token.clone()]))
+        if let Some(ref tokens) = cfg.access_tokens {
+            Arc::new(SharedTokenAccess::from_tokens(tokens)?)
         } else {
             Arc::new(AllowAll)
         };
 
-    let access_mode = if cfg.access_token.is_some() {
+    let access_mode = if cfg.access_tokens.is_some() {
         "shared_token".to_string()
     } else {
         "open".to_string()
@@ -345,6 +396,9 @@ pub async fn build_server_config(cfg: &ResolvedConfig) -> anyhow::Result<(Server
         };
         (Some(tls), quic)
     } else {
+        if cfg.https_bind_addr.is_some() {
+            bail!("https_bind_addr requires TLS certificates outside --dev mode");
+        }
         if cfg.enable_qad {
             bail!("QAD requires TLS certificates outside --dev mode");
         }
@@ -367,4 +421,85 @@ pub async fn build_server_config(cfg: &ResolvedConfig) -> anyhow::Result<(Server
     server.metrics_addr = cfg.metrics_bind_addr;
 
     Ok((server, access_mode))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_shared_token_list_and_empty_elements() {
+        let empty_cfg = FileConfig {
+            access: AccessConfig::SharedToken(vec![]),
+            ..Default::default()
+        };
+        assert!(resolve(empty_cfg, CliOverrides::default()).is_err());
+
+        let blank_elem = FileConfig {
+            access: AccessConfig::SharedToken(vec!["valid".into(), "".into()]),
+            ..Default::default()
+        };
+        assert!(resolve(blank_elem, CliOverrides::default()).is_err());
+
+        let blank_cli = CliOverrides {
+            access_token: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(resolve(FileConfig::default(), blank_cli).is_err());
+    }
+
+    #[test]
+    fn shared_token_verifies_all_configured_tokens() {
+        let cfg = FileConfig {
+            access: AccessConfig::SharedToken(vec!["token-a".into(), "token-b".into()]),
+            ..Default::default()
+        };
+        let resolved = resolve(cfg, CliOverrides::default()).unwrap();
+        let tokens = resolved.access_tokens.as_ref().unwrap();
+        assert_eq!(tokens.len(), 2);
+
+        let access = SharedTokenAccess::from_tokens(tokens).unwrap();
+        assert!(access.verify_token("token-a"));
+        assert!(access.verify_token("token-b"));
+        assert!(!access.verify_token("token-c"));
+        assert!(!access.verify_token(""));
+    }
+
+    #[test]
+    fn metrics_bind_defaults_to_loopback() {
+        let cfg = FileConfig::default();
+        assert_eq!(
+            cfg.metrics_bind_addr(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_METRICS_PORT))
+        );
+    }
+
+    #[test]
+    fn rejects_reloading_cert_mode() {
+        let cfg = FileConfig {
+            tls: Some(FileTlsConfig {
+                https_bind_addr: None,
+                quic_bind_addr: None,
+                cert_mode: CertMode::Reloading,
+                cert_dir: None,
+                manual_cert_path: None,
+                manual_key_path: None,
+            }),
+            ..Default::default()
+        };
+        assert!(resolve(cfg, CliOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn rejects_https_bind_without_tls_material() {
+        let err = resolve(
+            FileConfig::default(),
+            CliOverrides {
+                https_bind: Some("0.0.0.0:443".parse().unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--https-bind"));
+    }
 }

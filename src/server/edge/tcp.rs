@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::server::common::PortMapping;
 use anyhow::Context;
@@ -19,6 +20,7 @@ use crate::server::edge::transport::AgentStream;
 type MappingKey = (String, u16); // (subdomain, external_port)
 
 struct ActiveListener {
+    id: u64,
     stop: oneshot::Sender<()>,
 }
 
@@ -26,6 +28,7 @@ struct ActiveListener {
 pub struct TcpMappingManager {
     inner: Arc<Mutex<HashMap<MappingKey, ActiveListener>>>,
     control: Arc<Mutex<Option<ControlClient>>>,
+    next_id: Arc<AtomicU64>,
 }
 
 impl TcpMappingManager {
@@ -75,12 +78,19 @@ impl TcpMappingManager {
             }
 
             let (stop_tx, stop_rx) = oneshot::channel();
+            let listener_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
             {
                 let mut guard = self.inner.lock();
                 if guard.contains_key(&key) {
                     continue;
                 }
-                guard.insert(key.clone(), ActiveListener { stop: stop_tx });
+                guard.insert(
+                    key.clone(),
+                    ActiveListener {
+                        id: listener_id,
+                        stop: stop_tx,
+                    },
+                );
             }
 
             let registry = registry.clone();
@@ -112,7 +122,11 @@ impl TcpMappingManager {
                         "TCP mapping listener exited"
                     );
                 }
-                mgr.inner.lock().remove(&(subdomain, external_port));
+                let exit_key = (subdomain, external_port);
+                let mut guard = mgr.inner.lock();
+                if guard.get(&exit_key).is_some_and(|l| l.id == listener_id) {
+                    guard.remove(&exit_key);
+                }
             });
         }
     }

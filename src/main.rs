@@ -1,4 +1,5 @@
 use std::env;
+use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -23,6 +24,12 @@ struct Cli {
     state_dir: Option<String>,
     #[arg(long, env = "WARP_JSON_LOGS")]
     json_logs: bool,
+    /// Client config file path (defaults to $XDG_CONFIG_HOME/warp/config.toml)
+    #[arg(short = 'f', long = "config", env = "WARP_CONFIG")]
+    config: Option<PathBuf>,
+    /// Target server profile name from client config
+    #[arg(long = "server", env = "WARP_SERVER", global = true)]
+    server: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -44,7 +51,7 @@ enum Command {
 }
 
 fn main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    oath::tls::install_pq_crypto_provider();
 
     #[cfg(windows)]
     warp::client::service::setup_elevation_capture();
@@ -67,8 +74,6 @@ fn main() {
 }
 
 async fn async_main() -> Result<()> {
-    let _ = dotenvy::dotenv();
-
     if let Some("gen-completions") = env::args().nth(1).as_deref() {
         return gen_completions(env::args().nth(2));
     }
@@ -85,7 +90,11 @@ async fn async_main() -> Result<()> {
         Command::Admin(args) => admin::run(args).await,
         Command::Agent(args) => warp::client::agent::run_daemon(args).await,
         Command::Client(cmd) => {
-            cli::run_command(cmd, cli.state_dir.as_deref(), cli.json_logs).await
+            let client_ctx = cli::server_config::ClientContext {
+                config_path: cli.config,
+                server: cli.server,
+            };
+            cli::run_command(cmd, cli.state_dir.as_deref(), cli.json_logs, client_ctx).await
         }
     }
 }

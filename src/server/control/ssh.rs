@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::server::control::auth::{AuthError, authenticate, authenticate_with_limit};
@@ -14,6 +15,11 @@ use crate::server::control::state::SharedState;
 
 fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
+}
+
+fn internal_err(ctx: &str, e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, context = ctx, "internal error in ssh handler");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +53,10 @@ pub async fn upload_ssh_recording_handler(
     {
         return err(StatusCode::BAD_REQUEST, "invalid contentSha256");
     }
+    let computed_sha256 = hex::encode(Sha256::digest(body.cast_text.as_bytes()));
+    if !computed_sha256.eq_ignore_ascii_case(&body.content_sha256) {
+        return err(StatusCode::BAD_REQUEST, "contentSha256 mismatch");
+    }
     let session_id: Uuid = match body.session_id.parse() {
         Ok(id) => id,
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid sessionId"),
@@ -54,18 +64,24 @@ pub async fn upload_ssh_recording_handler(
 
     let session_id_str = session_id.to_string();
     let session: Option<(String, String, String)> = match sqlx::query_as(
-        "SELECT organization_id, network_id, id FROM ssh_sessions WHERE id = $1",
+        "SELECT organization_id, network_id, dst_endpoint_id FROM ssh_sessions WHERE id = $1",
     )
     .bind(&session_id_str)
     .fetch_optional(&state.pool)
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("upload_ssh_recording_lookup_session", e),
     };
-    let Some((org_id, network_id, _)) = session else {
+    let Some((org_id, network_id, dst_endpoint_id)) = session else {
         return err(StatusCode::NOT_FOUND, "session not found");
     };
+    if !dst_endpoint_id.eq_ignore_ascii_case(&auth.endpoint_id) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "only session destination may upload recording",
+        );
+    }
 
     // Uploader must be a member of the session's network.
     let member: Option<(i32,)> = match sqlx::query_as(
@@ -78,7 +94,7 @@ pub async fn upload_ssh_recording_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("upload_ssh_recording_lookup_member", e),
     };
     if member.is_none() {
         return err(StatusCode::FORBIDDEN, "not a member of session network");
@@ -86,16 +102,12 @@ pub async fn upload_ssh_recording_handler(
 
     let byte_size = body.cast_text.len() as i32;
     let new_id = Uuid::new_v4().to_string();
-    let id: String = match sqlx::query_scalar(
+    let inserted_id: Option<String> = match sqlx::query_scalar(
         "INSERT INTO ssh_recordings \
            (id, session_id, organization_id, network_id, recorder_endpoint_id, \
             cast_text, content_sha256, byte_size) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         ON CONFLICT (session_id) DO UPDATE SET \
-           recorder_endpoint_id = EXCLUDED.recorder_endpoint_id, \
-           cast_text = EXCLUDED.cast_text, \
-           content_sha256 = EXCLUDED.content_sha256, \
-           byte_size = EXCLUDED.byte_size \
+         ON CONFLICT (session_id) DO NOTHING \
          RETURNING id",
     )
     .bind(&new_id)
@@ -104,13 +116,16 @@ pub async fn upload_ssh_recording_handler(
     .bind(&network_id)
     .bind(&auth.endpoint_id)
     .bind(&body.cast_text)
-    .bind(&body.content_sha256)
+    .bind(&computed_sha256)
     .bind(byte_size)
-    .fetch_one(&state.pool)
+    .fetch_optional(&state.pool)
     .await
     {
         Ok(id) => id,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("upload_ssh_recording_insert", e),
+    };
+    let Some(id) = inserted_id else {
+        return err(StatusCode::CONFLICT, "recording already exists for session");
     };
 
     let _ = sqlx::query("UPDATE ssh_sessions SET recorded = 1 WHERE id = $1")
@@ -205,7 +220,7 @@ pub async fn list_ssh_sessions_handler(
         .await
         {
             Ok(r) => r,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Err(e) => return internal_err("list_ssh_sessions_filtered", e),
         }
     } else {
         match sqlx::query_as(
@@ -223,7 +238,7 @@ pub async fn list_ssh_sessions_handler(
         .await
         {
             Ok(r) => r,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Err(e) => return internal_err("list_ssh_sessions", e),
         }
     };
 
@@ -252,7 +267,7 @@ pub async fn list_ssh_sessions_handler(
         .collect::<Result<Vec<_>, _>>();
     match rows {
         Ok(rows) => (StatusCode::OK, Json(json!({ "sessions": rows }))).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db row: {e}")),
+        Err(e) => internal_err("list_ssh_sessions_parse", e),
     }
 }
 
@@ -315,7 +330,7 @@ pub async fn list_ssh_recordings_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("list_ssh_recordings", e),
     };
 
     let rows = rows
@@ -338,7 +353,7 @@ pub async fn list_ssh_recordings_handler(
         .collect::<Result<Vec<_>, _>>();
     match rows {
         Ok(rows) => (StatusCode::OK, Json(json!({ "recordings": rows }))).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db row: {e}")),
+        Err(e) => internal_err("list_ssh_recordings_parse", e),
     }
 }
 
@@ -380,7 +395,7 @@ pub async fn get_ssh_recording_cast_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("get_ssh_recording_cast", e),
     };
     let Some(row) = row else {
         return err(StatusCode::NOT_FOUND, "recording not found");

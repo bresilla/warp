@@ -9,6 +9,7 @@ use crate::server::control::config::Args;
 use crate::server::control::pg_notify;
 use crate::server::control::posture::PostureGraceMap;
 use crate::server::control::service_auth::ServiceAuth;
+use crate::server::control::user_auth::UserAuthState;
 use crate::server::control::ws_hub::WsHub;
 
 pub struct AppState {
@@ -18,6 +19,7 @@ pub struct AppState {
     pub ws_hub: WsHub,
     pub metrics: crate::server::control::metrics::Metrics,
     pub service_auth: ServiceAuth,
+    pub user_auth: Arc<UserAuthState>,
     pub listen_connected: Arc<AtomicBool>,
     pub posture_grace: PostureGraceMap,
     pub audit: AuditEmitter,
@@ -29,6 +31,7 @@ impl AppState {
         pool: SqlitePool,
         policy_key: SigningKey,
         service_auth: ServiceAuth,
+        user_auth: Arc<UserAuthState>,
         audit: AuditEmitter,
     ) -> Self {
         let metrics =
@@ -40,6 +43,7 @@ impl AppState {
             policy_key,
             metrics,
             service_auth,
+            user_auth,
             listen_connected: Arc::new(AtomicBool::new(false)),
             posture_grace: crate::server::control::posture::grace_map(),
             audit,
@@ -98,18 +102,29 @@ impl AppState {
 
         let edge_tokens = sqlx::query(
             "DELETE FROM edge_registration_tokens \
-             WHERE expires_at < $1 OR used_at IS NOT NULL",
+             WHERE used_at IS NULL AND expires_at < $1",
         )
         .bind(&now)
         .execute(&self.pool)
         .await?
         .rows_affected();
 
-        if challenges + enrollment + edge_tokens > 0 {
+        let now_unix = jiff::Timestamp::now().as_second();
+        let auth_tokens = sqlx::query(
+            "DELETE FROM auth_tokens \
+             WHERE expires_at > 0 AND expires_at < $1",
+        )
+        .bind(now_unix)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+
+        if challenges + enrollment + edge_tokens + auth_tokens > 0 {
             tracing::info!(
                 challenges,
                 enrollment,
                 edge_tokens,
+                auth_tokens,
                 "purged expired ephemeral tokens"
             );
         }

@@ -80,12 +80,17 @@ impl WsHub {
     }
 
     pub async fn push_to(&self, endpoint_id: &str, msg: ServerMsg) -> bool {
-        let Some(tx) = self.inner.subs.get(endpoint_id) else {
+        let Some(tx) = self.inner.subs.get(endpoint_id).map(|r| r.clone()) else {
             return false;
         };
-        // Prefer waiting over try_send so StopServe / StartServe are not dropped
-        // when the agent is briefly busy.
-        tx.send(msg).await.is_ok()
+        match tokio::time::timeout(std::time::Duration::from_secs(2), tx.send(msg)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                tracing::warn!(%endpoint_id, "ws push timed out; dropping slow message");
+                false
+            }
+        }
     }
 
     /// Broadcast a peer-left delta to other agents on the network.
@@ -217,5 +222,37 @@ impl WsHub {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn push_to_releases_map_guard_before_await_and_times_out() {
+        let metrics = Metrics::new().expect("metrics");
+        let hub = WsHub::new(metrics);
+        let net_id = Uuid::new_v4();
+        let _rx = hub.register("ep-stalled".into(), "org-1".into(), vec![net_id]);
+
+        for _ in 0..64 {
+            assert!(hub.push_to("ep-stalled", ServerMsg::PostureRecheck).await);
+        }
+
+        let hub_clone = hub.clone();
+        let push_handle = tokio::spawn(async move {
+            hub_clone
+                .push_to("ep-stalled", ServerMsg::PostureRecheck)
+                .await
+        });
+
+        tokio::task::yield_now().await;
+        // Concurrent write to the same map must not deadlock while push_to awaits.
+        let _rx2 = hub.register("ep-other".into(), "org-1".into(), vec![net_id]);
+        hub.unregister("ep-other", "org-1", &[net_id]);
+
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        assert!(!push_handle.await.unwrap());
     }
 }

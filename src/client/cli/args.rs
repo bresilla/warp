@@ -26,6 +26,13 @@ pub enum Command {
     Send(crate::client::cli::cmds_send::SendArgs),
     Login(crate::client::cli::cmds_bootstrap::LoginArgs),
     Logout(crate::client::cli::cmds_bootstrap::LogoutArgs),
+    /// Switch the default configured server profile
+    Use(crate::client::cli::cmds_bootstrap::UseArgs),
+    /// Show the currently authenticated identity on the active server
+    Whoami(crate::client::cli::cmds_bootstrap::WhoamiArgs),
+    /// Manage user OpenSSH keys for `warp login --ssh`
+    #[command(name = "ssh-key")]
+    SshKey(crate::client::cli::cmds_bootstrap::SshKeyArgs),
     Validate(crate::client::cli::cmds::ValidateArgs),
     Reload(crate::client::cli::cmds::ReloadArgs),
     #[command(subcommand)]

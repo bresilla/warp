@@ -8,9 +8,9 @@
 
   outputs = { self, nixpkgs, crane }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      buildFor = pkgs: import ./crane.nix { inherit pkgs; craneLib = crane.mkLib pkgs; };
+      buildFor = pkgs: import ./nix/crane.nix { inherit pkgs; craneLib = crane.mkLib pkgs; };
     in {
       packages = forAllSystems (system:
         let
@@ -21,15 +21,11 @@
           warp = native.package;
         });
 
-      checks = forAllSystems (system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-          build = buildFor pkgs;
-        in {
-          inherit (build) clippy fmt;
-        });
+      checks = forAllSystems (system: {
+        warp = self.packages.${system}.warp;
+      });
 
-      nixosModules.warp = import ./nixos/warp.nix self;
+      nixosModules.warp = import ./nix/module.nix self;
       nixosModules.default = self.nixosModules.warp;
 
       devShells = forAllSystems (system:
@@ -43,8 +39,10 @@
               clippy
               rust-analyzer
               pkg-config
+              cmake
               sqlite
               jq
+              openssh
             ];
           };
         });

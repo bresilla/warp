@@ -66,7 +66,7 @@ impl ExternalLookup for HickoryLookup {
 }
 
 fn ensure_rustls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Read the OS resolver list, dropping any entry that points at PeerDNS

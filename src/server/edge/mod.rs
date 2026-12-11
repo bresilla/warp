@@ -195,7 +195,7 @@ async fn run(cfg: RunConfig) -> anyhow::Result<()> {
     tracing::info!(%endpoint_id, "edge iroh endpoint online");
 
     let registry = TunnelRegistry::new();
-    let auth = AuthStore::default();
+    let auth = AuthStore::new(cfg.open_auth);
     let tcp_mgr = TcpMappingManager::new();
     if cfg.open_auth {
         tracing::warn!("open-auth enabled - accepting first-seen tokens (dev only)");

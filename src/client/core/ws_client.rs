@@ -223,7 +223,7 @@ fn ensure_rustls_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_some() {
         return;
     }
-    if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
+    if let Err(err) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
         tracing::warn!(
             ?err,
             "rustls CryptoProvider already installed by another thread"

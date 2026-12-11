@@ -18,6 +18,11 @@ fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
+fn internal_err(ctx: &str, e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, context = ctx, "internal error in ssh_auth handler");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+}
+
 fn random_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
@@ -25,8 +30,6 @@ fn random_token() -> String {
 }
 
 type ChallengePollRow = (String, Option<String>, Option<String>, String, String);
-
-type ProofVerifyRow = (String, String, Option<String>, bool);
 
 fn management_base(_state: &SharedState) -> String {
     std::env::var("DASHBOARD_URL")
@@ -81,7 +84,7 @@ pub async fn evaluate_ssh_auth_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("evaluate_ssh_auth_membership", e),
     };
     let Some((network_id, org_id)) = membership else {
         return err(StatusCode::FORBIDDEN, "no shared active network");
@@ -94,13 +97,13 @@ pub async fn evaluate_ssh_auth_handler(
             .await
         {
             Ok(r) => r,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Err(e) => return internal_err("evaluate_ssh_auth_last_auth", e),
         };
 
     if let Some((authenticated_at_str,)) = last_auth {
         let authenticated_at = match authenticated_at_str.parse::<Timestamp>() {
             Ok(timestamp) => timestamp,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db time: {e}")),
+            Err(e) => return internal_err("evaluate_ssh_auth_parse_ts", e),
         };
         let age = Timestamp::now().duration_since(authenticated_at).as_secs();
         if age >= 0 && (age as u64) < body.check_period_secs {
@@ -132,7 +135,7 @@ pub async fn evaluate_ssh_auth_handler(
     .execute(&state.pool)
     .await
     {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}"));
+        return internal_err("evaluate_ssh_auth_insert_challenge", e);
     }
 
     let reauth_url = format!("{}/auth/ssh?token={challenge}", management_base(&state));
@@ -179,7 +182,7 @@ pub async fn poll_ssh_auth_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("poll_ssh_auth_lookup", e),
     };
     let Some((status, proof_token, proof_expires_at, expires_at_str, endpoint_id)) = row else {
         return err(StatusCode::NOT_FOUND, "challenge not found");
@@ -195,7 +198,7 @@ pub async fn poll_ssh_auth_handler(
 
     let expires_at = match expires_at_str.parse::<Timestamp>() {
         Ok(timestamp) => timestamp,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db time: {e}")),
+        Err(e) => return internal_err("poll_ssh_auth_parse_ts", e),
     };
     if status == "pending" && Timestamp::now() > expires_at {
         let _ = sqlx::query(
@@ -282,43 +285,38 @@ pub async fn verify_ssh_auth_handler(
     .await
     {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+        Err(e) => return internal_err("verify_ssh_auth_membership", e),
     };
     if shared.is_none() {
         return err(StatusCode::FORBIDDEN, "no shared active network");
     }
 
     if let Some(token) = body.auth_token.as_deref().filter(|t| !t.is_empty()) {
-        let row: Option<ProofVerifyRow> = match sqlx::query_as(
-            "SELECT status, endpoint_id, proof_expires_at, proof_consumed_at IS NOT NULL \
-             FROM ssh_auth_challenges WHERE proof_token = $1",
+        let now = db::now_rfc3339();
+        let consumed = match sqlx::query(
+            "UPDATE ssh_auth_challenges \
+             SET proof_consumed_at = $2 \
+             WHERE proof_token = $1 \
+               AND status = 'completed' \
+               AND lower(endpoint_id) = lower($3) \
+               AND lower(dst_endpoint_id) = lower($4) \
+               AND proof_consumed_at IS NULL \
+               AND (proof_expires_at IS NULL OR proof_expires_at >= $2)",
         )
         .bind(token)
-        .fetch_optional(&state.pool)
+        .bind(&now)
+        .bind(&body.peer_endpoint_id)
+        .bind(&auth.endpoint_id)
+        .execute(&state.pool)
         .await
         {
-            Ok(r) => r,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Ok(res) => res.rows_affected(),
+            Err(e) => {
+                tracing::error!(?e, "failed to consume ssh auth proof token");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+            }
         };
-        if let Some((status, endpoint_id, proof_expires_at, proof_consumed_at)) = row
-            && status == "completed"
-            && endpoint_id.eq_ignore_ascii_case(&body.peer_endpoint_id)
-            && !proof_consumed_at
-            && proof_expires_at
-                .as_deref()
-                .and_then(|raw| raw.parse::<Timestamp>().ok())
-                .map(|expiry| Timestamp::now() <= expiry)
-                .unwrap_or(true)
-        {
-            let now = db::now_rfc3339();
-            let _ = sqlx::query(
-                "UPDATE ssh_auth_challenges SET proof_consumed_at = $2 \
-                 WHERE proof_token = $1 AND proof_consumed_at IS NULL",
-            )
-            .bind(token)
-            .bind(&now)
-            .execute(&state.pool)
-            .await;
+        if consumed == 1 {
             return (
                 StatusCode::OK,
                 Json(json!({ "status": "ok", "method": "proof" })),
@@ -335,13 +333,13 @@ pub async fn verify_ssh_auth_handler(
             .await
         {
             Ok(r) => r,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db: {e}")),
+            Err(e) => return internal_err("verify_ssh_auth_last_auth", e),
         };
 
     if let Some((authenticated_at_str,)) = last_auth {
         let authenticated_at = match authenticated_at_str.parse::<Timestamp>() {
             Ok(timestamp) => timestamp,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("db time: {e}")),
+            Err(e) => return internal_err("verify_ssh_auth_parse_ts", e),
         };
         let age = Timestamp::now().duration_since(authenticated_at).as_secs();
         if age >= 0 && (age as u64) < body.check_period_secs {

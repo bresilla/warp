@@ -1,7 +1,10 @@
+use std::sync::Mutex;
 use std::time::Duration;
 
 use metrics::{counter, describe_counter, describe_gauge, gauge};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+
+static GLOBAL_PROMETHEUS_HANDLE: Mutex<Option<PrometheusHandle>> = Mutex::new(None);
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -10,6 +13,14 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn new() -> anyhow::Result<Self> {
+        let mut guard = GLOBAL_PROMETHEUS_HANDLE
+            .lock()
+            .expect("prometheus handle lock");
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Self {
+                handle: existing.clone(),
+            });
+        }
         let handle = PrometheusBuilder::new()
             .with_recommended_naming(true)
             .install_recorder()?;
@@ -18,6 +29,9 @@ impl Metrics {
         describe_counter!("warp_auth_failures_total", "Failed auth attempts");
         describe_gauge!("warp_devices_online", "Devices with live WS");
         describe_gauge!("warp_ws_connected", "Currently open WS sessions");
+
+        *guard = Some(handle.clone());
+        drop(guard);
 
         let upkeep = handle.clone();
         tokio::spawn(async move {

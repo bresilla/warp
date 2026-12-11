@@ -7,11 +7,14 @@ Warp uses a single Cargo crate rooted at `Cargo.toml` with one library target (`
 ```text
 warp/
 ├── Cargo.toml               # Single crate definition
-├── flake.nix                # Nix packages, checks, NixOS module, devShell
-├── crane.nix                # Crane build, clippy, and rustfmt derivations
+├── flake.nix                # Linux-only Nix packages, checks, NixOS module, devShell
+├── .cast.lua                # Cast CI release recipe
 ├── .make.lua                # oslo make recipes (build, test, clippy, fmt, verify)
-├── nixos/
-│   └── warp.nix             # NixOS module for control plane, migrations, edge, relay
+├── config/
+│   └── server.example.toml  # Example control-plane server configuration
+├── nix/
+│   ├── crane.nix            # Crane Rust package derivation
+│   └── module.nix           # NixOS module for control plane, migrations, edge, relay
 ├── book/                    # mdBook documentation source
 └── src/
     ├── lib.rs               # Exposes `client` and `server` modules

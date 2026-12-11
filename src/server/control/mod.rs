@@ -1,4 +1,4 @@
-mod admin;
+pub mod admin;
 mod audit;
 mod auth;
 pub mod ca_crypto;
@@ -12,27 +12,29 @@ mod device_labels;
 mod device_metadata;
 mod entity_notify;
 mod ha;
-mod http;
+pub mod http;
 mod ip_alloc;
+pub mod jwt;
 mod metrics;
 mod observability;
 mod org_agent_policy;
 mod pg_inet;
 mod pg_notify;
 mod policy_store;
-mod posture;
+pub mod posture;
 mod presence;
 mod reconnect;
 mod register;
 mod relay_map;
-mod service_auth;
+pub mod service_auth;
 mod signing_key;
 mod snapshot;
 mod ssh;
 mod ssh_auth;
-mod state;
+pub mod state;
 pub mod token_hash;
 mod tunnels;
+pub mod user_auth;
 mod ws;
 mod ws_hub;
 
@@ -46,15 +48,25 @@ use crate::server::audit::{
 };
 use crate::server::control::admin::AdminState;
 pub use crate::server::control::config::Args as ServeArgs;
+use crate::server::control::config::ServerFileConfig;
 use crate::server::control::service_auth::ServiceAuth;
 use crate::server::control::state::AppState;
+use crate::server::control::user_auth::UserAuthState;
 
 /// Run the Warp control plane HTTP, WebSocket, and internal admin servers.
-pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
     observability::init(&args)?;
 
+    let mut file_cfg = match &args.config {
+        Some(path) => ServerFileConfig::load(path).context("load server config")?,
+        None => ServerFileConfig::default(),
+    };
+    file_cfg.merge_env_fallbacks(&args);
+    args.apply_file_defaults(&file_cfg);
+    let user_auth = Arc::new(UserAuthState::from_config(&file_cfg.auth).context("load [auth]")?);
+
     tracing::info!(
-        ?args.bind,
+        bind = %args.bind_addr(),
         deployment_relay_mode = ?crate::server::control::relay_map::deployment_relay_mode(),
         "starting warp control plane"
     );
@@ -94,10 +106,11 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         pool,
         policy_key,
         service_auth,
+        user_auth,
         audit,
     ));
 
-    let database_url = args.database_url.expose_secret().to_string();
+    let database_url = args.database_url_str().to_string();
     let listener_state = state.clone();
     tokio::spawn(async move {
         if let Err(e) = pg_notify::run_listener(
@@ -167,7 +180,7 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     });
 
     let admin_state = AdminState::new(state.clone(), env!("CARGO_PKG_VERSION"));
-    let admin_bind = args.admin_bind.clone();
+    let admin_bind = args.admin_bind_addr().to_string();
     tokio::spawn(async move {
         if let Err(e) = admin::serve(&admin_bind, admin_state).await {
             tracing::error!(?e, "admin API server failed");

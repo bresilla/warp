@@ -13,6 +13,14 @@ use crate::server::control::device_labels::{labels_to_json, merge_labels, normal
 use crate::server::control::pg_notify;
 use crate::server::control::state::SharedState;
 
+fn internal_err(ctx: &str, e: impl std::fmt::Display) -> (StatusCode, String) {
+    tracing::error!(error = %e, context = ctx, "internal error in device handler");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal server error".into(),
+    )
+}
+
 #[derive(Debug, Deserialize)]
 pub struct PatchDeviceLabelsBody {
     #[serde(flatten)]
@@ -130,7 +138,10 @@ pub async fn patch_device_expiry_handler(
             let _ = pg_notify::emit_org_changed(&state.pool, &auth.organization_id).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")).into_response(),
+        Err(e) => {
+            tracing::error!(?e, "patch_device_expiry db update failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -147,7 +158,7 @@ pub async fn merge_device_labels(
     .bind(organization_id)
     .fetch_optional(&state.pool)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+    .map_err(|e| internal_err("merge_device_labels_select", e))?;
 
     let Some((existing_str,)) = row else {
         return Err((StatusCode::NOT_FOUND, "device not found".into()));
@@ -162,17 +173,17 @@ pub async fn merge_device_labels(
         .bind(endpoint_id)
         .execute(&state.pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("merge_device_labels_update", e))?;
 
     sqlx::query("UPDATE organization SET snapshot_version = snapshot_version + 1 WHERE id = $1")
         .bind(organization_id)
         .execute(&state.pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("merge_device_labels_bump", e))?;
 
     pg_notify::emit_org_changed(&state.pool, organization_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("notify: {e}")))?;
+        .map_err(|e| internal_err("merge_device_labels_notify", e))?;
 
     crate::server::control::audit::log(
         &state.audit,
@@ -286,7 +297,7 @@ async fn list_device_tags(
             .bind(endpoint_id)
             .fetch_all(pool)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+            .map_err(|e| internal_err("list_device_tags", e))?;
     Ok(rows.into_iter().map(|(t,)| t).collect())
 }
 
@@ -300,7 +311,7 @@ async fn assert_device_can_assign_tags(
         .bind(endpoint_id)
         .fetch_all(pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("assert_device_tags_held", e))?;
     let held: std::collections::HashSet<String> = held.into_iter().map(|(t,)| t).collect();
 
     for tag in tags {
@@ -311,7 +322,7 @@ async fn assert_device_can_assign_tags(
         .bind(tag)
         .fetch_optional(pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("assert_device_tags_def", e))?;
 
         let Some((owners_str,)) = owners else {
             return Err((
@@ -351,7 +362,7 @@ async fn apply_device_tag_changes(
             .bind(tag)
             .execute(pool)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+            .map_err(|e| internal_err("apply_device_tags_delete", e))?;
     }
     for tag in add {
         sqlx::query(
@@ -361,18 +372,18 @@ async fn apply_device_tag_changes(
         .bind(tag)
         .execute(pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("apply_device_tags_insert", e))?;
     }
 
     sqlx::query("UPDATE organization SET snapshot_version = snapshot_version + 1 WHERE id = $1")
         .bind(organization_id)
         .execute(pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+        .map_err(|e| internal_err("apply_device_tags_bump", e))?;
 
     pg_notify::emit_org_changed(pool, organization_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("notify: {e}")))?;
+        .map_err(|e| internal_err("apply_device_tags_notify", e))?;
 
     crate::server::control::audit::log(
         audit,
@@ -424,7 +435,7 @@ pub async fn resolve_enroll_expires_in(
             .bind(organization_id)
             .fetch_optional(pool)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
+            .map_err(|e| internal_err("resolve_enroll_expires_in", e))?;
 
     let Some((settings_str,)) = settings_row else {
         return Ok(None);
