@@ -16,7 +16,7 @@ let
   common = {
     inherit src nativeBuildInputs buildInputs;
     pname = "warp";
-    version = "0.9.1";
+    version = "0.9.3";
     strictDeps = true;
     installCargoArtifactsMode = "use-zstd";
   } // extra;
