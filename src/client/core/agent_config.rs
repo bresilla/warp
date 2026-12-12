@@ -2,7 +2,8 @@
 //! node, Direct networks, firewall, DNS, connect allowlist, logging, mDNS, and updates.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use crate::server::common::DnsConfig;
 use crate::server::common::policy::{PortRange, Protocol};
@@ -866,6 +867,166 @@ pub fn save_connect_allowlist(
     cfg.save(paths)
 }
 
+pub const DEFAULT_DECLARATIVE_AGENT_CONFIG_PATH: &str = "/etc/warp/agent.json";
+
+fn default_declarative_serve_acl() -> String {
+    "all_peers".to_string()
+}
+
+/// Declarative mesh serve entry from `WARP_AGENT_CONFIG` (`/etc/warp/agent.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclarativeServeConfig {
+    pub target: String,
+    #[serde(default = "default_declarative_serve_acl")]
+    pub acl: String,
+    #[serde(default)]
+    pub tls: bool,
+}
+
+/// Declarative agent config loaded from `WARP_AGENT_CONFIG` (or `/etc/warp/agent.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclarativeAgentConfig {
+    #[serde(default)]
+    pub control_url: Option<String>,
+    #[serde(default)]
+    pub serves: BTreeMap<String, DeclarativeServeConfig>,
+    #[serde(default)]
+    pub dns_records: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclarativeReconcileReport {
+    pub serves_started: usize,
+    pub serves_failed: usize,
+    pub dns_records_applied: usize,
+}
+
+impl DeclarativeAgentConfig {
+    pub fn load_from_path(path: &Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read declarative agent config {}", path.display()))?;
+        let mut cfg: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("parse declarative agent config {}", path.display()))?;
+        cfg.control_url = cfg
+            .control_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(cfg)
+    }
+
+    pub fn load_from_env_or_default(
+        explicit_path: Option<&Path>,
+        env_control_url: Option<&str>,
+    ) -> anyhow::Result<Option<Self>> {
+        let mut loaded = if let Some(path) = explicit_path {
+            Some(Self::load_from_path(path)?)
+        } else if let Some(env_path) = std::env::var_os("WARP_AGENT_CONFIG")
+            && !env_path.is_empty()
+        {
+            Some(Self::load_from_path(&PathBuf::from(env_path))?)
+        } else {
+            let default_path = Path::new(DEFAULT_DECLARATIVE_AGENT_CONFIG_PATH);
+            if default_path.is_file() {
+                Some(Self::load_from_path(default_path)?)
+            } else {
+                None
+            }
+        };
+
+        let control_override = env_control_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var("WARP_CONTROL_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
+        if let Some(url) = control_override {
+            loaded.get_or_insert_with(Self::default).control_url = Some(url);
+        }
+
+        Ok(loaded)
+    }
+
+    /// Reconcile declarative DNS records and mesh serves against live runtime managers.
+    #[cfg(feature = "serve")]
+    pub async fn reconcile(
+        &self,
+        routes: &crate::client::core::routing::RoutingTable,
+        serves: &crate::client::core::serve::ServeManager,
+    ) -> DeclarativeReconcileReport {
+        let dns_records_applied = routes.set_static_dns_records(&self.dns_records);
+        let mut serves_started = 0usize;
+        let mut serves_failed = 0usize;
+        let suffix = routes.dns_suffix();
+
+        for (name, spec) in &self.serves {
+            let Ok(target_addr) = spec.target.trim().parse::<SocketAddr>() else {
+                tracing::warn!(
+                    serve = %name,
+                    target = %spec.target,
+                    "skipping declarative serve with invalid socket address"
+                );
+                serves_failed += 1;
+                continue;
+            };
+            let protocol = if spec.tls { "https" } else { "tcp" };
+            let internal_hostname = if name.contains('.') {
+                name.clone()
+            } else {
+                format!("{name}.{suffix}")
+            };
+            let cert_pair = if spec.tls {
+                match crate::server::edge::https::generate_dev_cert(&internal_hostname) {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        tracing::warn!(?e, serve = %name, "failed to generate TLS cert for declarative serve");
+                        serves_failed += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let acl = crate::client::core::serve::ServeAcl {
+                access_mode: spec.acl.clone(),
+                allowed_tags: Vec::new(),
+                allowed_endpoint_ids: Vec::new(),
+            };
+            let id = format!("declarative-{name}");
+            match serves
+                .start(
+                    id,
+                    target_addr.port(),
+                    protocol,
+                    &internal_hostname,
+                    cert_pair.as_ref().map(|(c, _)| c.as_str()),
+                    cert_pair.as_ref().map(|(_, k)| k.as_str()),
+                    acl,
+                    Some(target_addr),
+                    false,
+                )
+                .await
+            {
+                Ok(_) => serves_started += 1,
+                Err(e) => {
+                    tracing::warn!(?e, serve = %name, target = %target_addr, "failed to start declarative serve");
+                    serves_failed += 1;
+                }
+            }
+        }
+
+        DeclarativeReconcileReport {
+            serves_started,
+            serves_failed,
+            dns_records_applied,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,5 +1152,68 @@ users = ["*"]
         )
         .unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn declarative_agent_config_loads_and_reconciles_serves_and_dns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("agent.json");
+
+        // Reserve an ephemeral loopback port for the test serve
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let json = serde_json::json!({
+            "control_url": "https://control.example.com",
+            "serves": {
+                "api": {
+                    "target": format!("127.0.0.1:{free_port}"),
+                    "acl": "all_peers",
+                    "tls": false
+                }
+            },
+            "dns_records": {
+                "app.warp": "10.7.0.42",
+                "metrics": "10.7.0.43"
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        let loaded = DeclarativeAgentConfig::load_from_env_or_default(
+            Some(&cfg_path),
+            Some("https://override.example.com"),
+        )
+        .unwrap()
+        .expect("config loaded");
+        assert_eq!(
+            loaded.control_url.as_deref(),
+            Some("https://override.example.com")
+        );
+        assert_eq!(loaded.serves.len(), 1);
+        assert_eq!(loaded.dns_records.len(), 2);
+
+        let routes = crate::client::core::routing::RoutingTable::new();
+        let serves = crate::client::core::serve::ServeManager::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            routes.clone(),
+        );
+        let report = loaded.reconcile(&routes, &serves).await;
+        assert_eq!(report.dns_records_applied, 2);
+        assert_eq!(report.serves_started, 1);
+        assert_eq!(report.serves_failed, 0);
+        assert_eq!(
+            routes.resolve_dns_a("app.warp"),
+            Some(std::net::Ipv4Addr::new(10, 7, 0, 42))
+        );
+        assert_eq!(
+            routes.resolve_dns_a("metrics.warp"),
+            Some(std::net::Ipv4Addr::new(10, 7, 0, 43))
+        );
+        assert_eq!(serves.list().len(), 1);
+        assert_eq!(serves.list()[0].id, "declarative-api");
+        for info in serves.list() {
+            let _ = serves.stop(info.port).await;
+        }
     }
 }

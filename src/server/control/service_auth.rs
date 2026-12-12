@@ -150,7 +150,7 @@ impl IntoResponse for ServiceAuthError {
             Self::BadSignature => (StatusCode::UNAUTHORIZED, "bad signature"),
             Self::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "nonce cache full"),
         };
-        (status, msg).into_response()
+        crate::server::control::http::json_error(status, msg)
     }
 }
 

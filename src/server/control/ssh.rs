@@ -18,7 +18,7 @@ use crate::server::control::state::SharedState;
 use crate::server::control::user_auth::{authenticate_user, require_warp_access};
 
 fn err(code: StatusCode, msg: &str) -> Response {
-    (code, Json(json!({ "error": msg }))).into_response()
+    crate::server::control::http::json_error(code, msg)
 }
 
 fn internal_err(ctx: &str, e: impl std::fmt::Display) -> Response {
@@ -245,46 +245,87 @@ pub async fn list_ssh_sessions_handler(
             Ok(None) => return err(StatusCode::UNAUTHORIZED, "authentication required"),
             Err((c, m)) => return err(c, &m),
         };
-        if !user.admin && user.permissions.orgs.is_empty() && user.permissions.networks.is_empty() {
+        if !user.has_any_read_access() {
             return err(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
         }
-        let rows: Vec<SessionScopedDbRow> = if let Some(status) = query.status.as_deref() {
-            match sqlx::query_as(
-                "SELECT s.id, s.organization_id, o.slug AS org_slug, s.network_id, \
-                        n.name AS network_name, s.src_endpoint_id, s.dst_endpoint_id, \
-                        s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
-                        s.started_at, s.ended_at, s.duration_ms \
-                 FROM ssh_sessions s \
-                 LEFT JOIN organization o ON o.id = s.organization_id \
-                 LEFT JOIN networks n ON n.id = s.network_id \
-                 WHERE s.status = $1 \
-                 ORDER BY s.started_at DESC LIMIT $2",
-            )
-            .bind(status)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => return internal_err("list_ssh_sessions_user_filtered", e),
+        let rows: Vec<SessionScopedDbRow> = match (query.status.as_deref(), user.admin) {
+            (Some(status), true) => {
+                match sqlx::query_as(
+                    "SELECT s.id, s.organization_id, o.slug AS org_slug, s.network_id, \
+                            n.name AS network_name, s.src_endpoint_id, s.dst_endpoint_id, \
+                            s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
+                            s.started_at, s.ended_at, s.duration_ms \
+                     FROM ssh_sessions s \
+                     LEFT JOIN organization o ON o.id = s.organization_id \
+                     LEFT JOIN networks n ON n.id = s.network_id \
+                     WHERE s.status = $1 \
+                     ORDER BY s.started_at DESC LIMIT $2",
+                )
+                .bind(status)
+                .bind(limit)
+                .fetch_all(&state.pool)
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return internal_err("list_ssh_sessions_user_filtered", e),
+                }
             }
-        } else {
-            match sqlx::query_as(
-                "SELECT s.id, s.organization_id, o.slug AS org_slug, s.network_id, \
-                        n.name AS network_name, s.src_endpoint_id, s.dst_endpoint_id, \
-                        s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
-                        s.started_at, s.ended_at, s.duration_ms \
-                 FROM ssh_sessions s \
-                 LEFT JOIN organization o ON o.id = s.organization_id \
-                 LEFT JOIN networks n ON n.id = s.network_id \
-                 ORDER BY s.started_at DESC LIMIT $1",
-            )
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => return internal_err("list_ssh_sessions_user", e),
+            (Some(status), false) => {
+                match sqlx::query_as(
+                    "SELECT s.id, s.organization_id, o.slug AS org_slug, s.network_id, \
+                            n.name AS network_name, s.src_endpoint_id, s.dst_endpoint_id, \
+                            s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
+                            s.started_at, s.ended_at, s.duration_ms \
+                     FROM ssh_sessions s \
+                     LEFT JOIN organization o ON o.id = s.organization_id \
+                     LEFT JOIN networks n ON n.id = s.network_id \
+                     WHERE s.status = $1 \
+                     ORDER BY s.started_at DESC",
+                )
+                .bind(status)
+                .fetch_all(&state.pool)
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return internal_err("list_ssh_sessions_user_filtered", e),
+                }
+            }
+            (None, true) => {
+                match sqlx::query_as(
+                    "SELECT s.id, s.organization_id, o.slug AS org_slug, s.network_id, \
+                            n.name AS network_name, s.src_endpoint_id, s.dst_endpoint_id, \
+                            s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
+                            s.started_at, s.ended_at, s.duration_ms \
+                     FROM ssh_sessions s \
+                     LEFT JOIN organization o ON o.id = s.organization_id \
+                     LEFT JOIN networks n ON n.id = s.network_id \
+                     ORDER BY s.started_at DESC LIMIT $1",
+                )
+                .bind(limit)
+                .fetch_all(&state.pool)
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return internal_err("list_ssh_sessions_user", e),
+                }
+            }
+            (None, false) => {
+                match sqlx::query_as(
+                    "SELECT s.id, s.organization_id, o.slug AS org_slug, s.network_id, \
+                            n.name AS network_name, s.src_endpoint_id, s.dst_endpoint_id, \
+                            s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
+                            s.started_at, s.ended_at, s.duration_ms \
+                     FROM ssh_sessions s \
+                     LEFT JOIN organization o ON o.id = s.organization_id \
+                     LEFT JOIN networks n ON n.id = s.network_id \
+                     ORDER BY s.started_at DESC",
+                )
+                .fetch_all(&state.pool)
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return internal_err("list_ssh_sessions_user", e),
+                }
             }
         };
         let filtered: Vec<SessionDbRow> = rows
@@ -300,6 +341,7 @@ pub async fn list_ssh_sessions_handler(
                 }
                 user.allows_warp_access(&orgs, &nets, false, false)
             })
+            .take(limit as usize)
             .map(|r| SessionDbRow {
                 id: r.id,
                 network_id: r.network_id,
@@ -463,26 +505,46 @@ pub async fn list_ssh_recordings_handler(
             Ok(None) => return err(StatusCode::UNAUTHORIZED, "authentication required"),
             Err((c, m)) => return err(c, &m),
         };
-        if !user.admin && user.permissions.orgs.is_empty() && user.permissions.networks.is_empty() {
+        if !user.has_any_read_access() {
             return err(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
         }
-        let rows: Vec<RecordingScopedDbRow> = match sqlx::query_as(
-            "SELECT r.id, r.session_id, r.organization_id, o.slug AS org_slug, \
-                    r.network_id, n.name AS network_name, r.recorder_endpoint_id, \
-                    r.content_sha256, r.byte_size, r.duration_ms, r.created_at, \
-                    s.src_hostname, s.dst_hostname, s.target_user \
-             FROM ssh_recordings r \
-             JOIN ssh_sessions s ON s.id = r.session_id \
-             LEFT JOIN organization o ON o.id = r.organization_id \
-             LEFT JOIN networks n ON n.id = r.network_id \
-             ORDER BY r.created_at DESC LIMIT $1",
-        )
-        .bind(limit)
-        .fetch_all(&state.pool)
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => return internal_err("list_ssh_recordings_user", e),
+        let rows: Vec<RecordingScopedDbRow> = if user.admin {
+            match sqlx::query_as(
+                "SELECT r.id, r.session_id, r.organization_id, o.slug AS org_slug, \
+                        r.network_id, n.name AS network_name, r.recorder_endpoint_id, \
+                        r.content_sha256, r.byte_size, r.duration_ms, r.created_at, \
+                        s.src_hostname, s.dst_hostname, s.target_user \
+                 FROM ssh_recordings r \
+                 JOIN ssh_sessions s ON s.id = r.session_id \
+                 LEFT JOIN organization o ON o.id = r.organization_id \
+                 LEFT JOIN networks n ON n.id = r.network_id \
+                 ORDER BY r.created_at DESC LIMIT $1",
+            )
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return internal_err("list_ssh_recordings_user", e),
+            }
+        } else {
+            match sqlx::query_as(
+                "SELECT r.id, r.session_id, r.organization_id, o.slug AS org_slug, \
+                        r.network_id, n.name AS network_name, r.recorder_endpoint_id, \
+                        r.content_sha256, r.byte_size, r.duration_ms, r.created_at, \
+                        s.src_hostname, s.dst_hostname, s.target_user \
+                 FROM ssh_recordings r \
+                 JOIN ssh_sessions s ON s.id = r.session_id \
+                 LEFT JOIN organization o ON o.id = r.organization_id \
+                 LEFT JOIN networks n ON n.id = r.network_id \
+                 ORDER BY r.created_at DESC",
+            )
+            .fetch_all(&state.pool)
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return internal_err("list_ssh_recordings_user", e),
+            }
         };
         let filtered: Vec<RecordingDbRow> = rows
             .into_iter()
@@ -497,6 +559,7 @@ pub async fn list_ssh_recordings_handler(
                 }
                 user.allows_warp_access(&orgs, &nets, false, false)
             })
+            .take(limit as usize)
             .map(|r| RecordingDbRow {
                 id: r.id,
                 session_id: r.session_id,

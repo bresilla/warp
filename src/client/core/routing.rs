@@ -74,6 +74,7 @@ pub struct Tables {
 pub struct RoutingTable {
     inner: Arc<ArcSwap<Tables>>,
     slices: Arc<Mutex<BTreeMap<Uuid, NetworkSlice>>>,
+    static_dns_records: Arc<parking_lot::RwLock<std::collections::HashMap<String, Ipv4Addr>>>,
     /// Monotonic membership-write sequence. Moves on every table rebuild even
     /// when the protocol version does not, so blocked connection state can
     /// retry on actual change rather than on timers.
@@ -121,6 +122,9 @@ impl RoutingTable {
                 version: 0,
             })),
             slices: Arc::new(Mutex::new(BTreeMap::new())),
+            static_dns_records: Arc::new(
+                parking_lot::RwLock::new(std::collections::HashMap::new()),
+            ),
             change_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             changes: tokio::sync::watch::channel(0).0,
         }
@@ -333,6 +337,40 @@ impl RoutingTable {
     /// packet cannot carry the hostname discriminator required by wildcard or
     /// target-host routes. Those routes are resolved by the explicit stream
     /// API, which sends the hostname in its authenticated header.
+    pub fn set_static_dns_records(&self, records: &BTreeMap<String, String>) -> usize {
+        let mut parsed = std::collections::HashMap::new();
+        for (name, target) in records {
+            let key = name.trim().trim_end_matches('.').to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Ok(ip) = target.trim().parse::<Ipv4Addr>() {
+                parsed.insert(key, ip);
+            } else {
+                tracing::warn!(
+                    record = %name,
+                    target = %target,
+                    "ignoring declarative DNS record with non-IPv4 target"
+                );
+            }
+        }
+        let count = parsed.len();
+        *self.static_dns_records.write() = parsed;
+        count
+    }
+
+    pub fn has_static_dns_record(&self, name: &str) -> bool {
+        let lower = name.trim_end_matches('.').to_ascii_lowercase();
+        let tables = self.inner.load();
+        let suffix = format!(".{}", tables.dns_suffix);
+        let bare = lower
+            .strip_suffix(&suffix)
+            .unwrap_or(lower.as_str())
+            .trim_end_matches('.');
+        let guard = self.static_dns_records.read();
+        guard.contains_key(&lower) || guard.contains_key(bare)
+    }
+
     pub fn resolve_dns_a(&self, name: &str) -> Option<Ipv4Addr> {
         let tables = self.inner.load();
         let suffix = format!(".{}", tables.dns_suffix);
@@ -342,6 +380,13 @@ impl RoutingTable {
             .strip_suffix(&suffix)
             .unwrap_or(lower.as_str())
             .trim_end_matches('.');
+
+        {
+            let guard = self.static_dns_records.read();
+            if let Some(&ip) = guard.get(&lower).or_else(|| guard.get(bare)) {
+                return Some(ip);
+            }
+        }
 
         // Try hostname.network.suffix for every known network name in peer set.
         for peer in tables.by_network_ip.values() {

@@ -26,11 +26,20 @@ let
     else
       null;
   warpAdminWrapper = pkgs.writeShellScriptBin "warp-admin" ''
-    export DATABASE_URL=${lib.escapeShellArg cfg.databaseUrl}
-    ${lib.optionalString (generatedConfigFile != null) ''
-      export WARP_SERVER_CONFIG=${lib.escapeShellArg (toString generatedConfigFile)}
-    ''}
-    exec ${lib.escapeShellArg warpBin} admin "$@"
+    exec /run/current-system/sw/bin/systemd-run \
+      --wait --pipe --collect --quiet \
+      -p User=${lib.escapeShellArg cfg.user} \
+      -p Group=${lib.escapeShellArg cfg.group} \
+      -p ReadWritePaths=/var/lib/warp \
+      -E DATABASE_URL=${lib.escapeShellArg cfg.databaseUrl} \
+      ${lib.optionalString (generatedConfigFile != null) ''
+        -E WARP_SERVER_CONFIG=${lib.escapeShellArg (toString generatedConfigFile)} \
+      ''} \
+      ${lib.optionalString (cfg.environmentFile != null) ''
+        -p EnvironmentFile=${lib.escapeShellArg cfg.environmentFile} \
+      ''} \
+      ${lib.concatMapStringsSep " " (c: "-p LoadCredential=${lib.escapeShellArg c}") (lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials)} \
+      ${lib.escapeShellArg warpBin} admin "$@"
   '';
   agentDeclarativeConfig = jsonFormat.generate "warp-agent.json" {
     control_url = cfg.agent.controlUrl;
@@ -466,6 +475,7 @@ in
             WARP_ADMIN_BIND = cfg.adminBind;
             WARP_POLICY_KEY_PATH = "/var/lib/warp/policy.key";
             WARP_DEPLOYMENT_RELAY_MODE = cfg.deploymentRelayMode;
+            WARP_LOG_FORMAT = "json";
             WARP_JSON_LOGS = "true";
           }
           // lib.optionalAttrs (generatedConfigFile != null) {
@@ -505,6 +515,7 @@ in
             WARP_EDGE_HTTPS_BIND = cfg.edge.httpsBind;
             WARP_EDGE_METRICS_BIND = cfg.edge.metricsBind;
             WARP_EDGE_STATE_DIR = "/var/lib/warp-edge";
+            WARP_LOG_FORMAT = "json";
             WARP_JSON_LOGS = "true";
           }
           // lib.optionalAttrs (cfg.edge.acmeEmail != null) {
@@ -637,6 +648,7 @@ in
             WARP_IFNAME = cfg.agent.interface;
             WARP_METRICS_BIND = cfg.agent.metricsBind;
             WARP_AGENT_CONFIG = "/etc/warp/agent.json";
+            WARP_LOG_FORMAT = "json";
             WARP_JSON_LOGS = "true";
           }
           // lib.optionalAttrs (cfg.agent.controlUrl != null) {

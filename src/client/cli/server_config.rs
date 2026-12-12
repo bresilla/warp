@@ -203,15 +203,33 @@ pub fn save_server_login(
     insecure_http: bool,
     set_default: bool,
 ) -> Result<PathBuf> {
+    save_server_login_with_issuer(ctx, name, url, token, None, insecure_http, set_default)
+}
+
+pub fn save_server_login_with_issuer(
+    ctx: &ClientContext,
+    name: &str,
+    url: &Url,
+    token: Option<String>,
+    issuer: Option<String>,
+    insecure_http: bool,
+    set_default: bool,
+) -> Result<PathBuf> {
     let cfg_path = resolve_config_path(ctx.config_path.as_deref())?;
     let mut cfg = ClientConfig::load(&cfg_path)?;
+    if let (Some(iss), Some(tok)) = (issuer.as_deref(), token.as_deref())
+        && !iss.trim().is_empty()
+        && !tok.trim().is_empty()
+    {
+        let _ = oath::client::OathSessionStore::save_default_jwt(iss, tok);
+    }
     cfg.servers.insert(
         name.to_string(),
         ServerProfile {
             url: url.clone(),
             token,
             token_file: None,
-            issuer: None,
+            issuer,
             insecure_http,
         },
     );

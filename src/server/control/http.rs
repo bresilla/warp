@@ -254,8 +254,36 @@ async fn serve_tls(
 
 // ---------- helpers ----------
 
+pub(crate) fn error_code_for_status(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::REQUEST_TIMEOUT => "request_timeout",
+        StatusCode::TOO_MANY_REQUESTS => "too_many_requests",
+        StatusCode::INTERNAL_SERVER_ERROR => "internal_error",
+        StatusCode::BAD_GATEWAY => "bad_gateway",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        _ => "error",
+    }
+}
+
+pub(crate) fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (
+        status,
+        Json(oath::observability::ErrorEnvelope::new(
+            error_code_for_status(status),
+            msg.into(),
+        )),
+    )
+        .into_response()
+}
+
 fn err(code: StatusCode, msg: &str) -> Response {
-    (code, Json(json!({ "error": msg }))).into_response()
+    json_error(code, msg)
 }
 
 fn internal_err(ctx: &str, e: impl std::fmt::Display) -> (StatusCode, String) {

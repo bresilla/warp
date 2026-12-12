@@ -99,7 +99,13 @@ pub(crate) async fn start_mesh(
     // Shared posture flag: written by PostureActor, read by the ACL engine.
     let src_posture_ok = Arc::new(arc_swap::ArcSwap::from_pointee(true));
 
-    let agent_cfg = crate::client::core::WarpConfig::load(&paths).unwrap_or_default();
+    let mut agent_cfg = crate::client::core::WarpConfig::load(&paths).unwrap_or_default();
+    if let Some(ref decl) = args.declarative
+        && let Some(ref url) = decl.control_url
+        && agent_cfg.control.url.is_none()
+    {
+        agent_cfg.control.url = Some(url.clone());
+    }
     let config_store = crate::client::core::EffectiveConfigStore::new();
     let _ = config_store.recompute(&agent_cfg, Default::default());
 
@@ -191,6 +197,17 @@ pub(crate) async fn start_mesh(
     drop(_pending_control);
 
     let config_store = node.effective_config.clone();
+
+    #[cfg(feature = "serve")]
+    if let Some(ref decl) = args.declarative {
+        let report = decl.reconcile(&node.routes, &node.serves).await;
+        tracing::info!(
+            serves_started = report.serves_started,
+            serves_failed = report.serves_failed,
+            dns_records = report.dns_records_applied,
+            "reconciled declarative agent config"
+        );
+    }
 
     // Seed merge from cached snapshot so TUN/DNS use remote policy before WS reconnect.
     if !is_direct && let Some(snap) = crate::client::core::state::load_snapshot_cache(&node.paths) {

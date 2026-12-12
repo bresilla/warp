@@ -15,7 +15,7 @@ use crate::client::cli::cmds::ipc_or_err;
 use crate::client::cli::server_config::{
     ClientContext, resolve_direct_login_token, run_ssh_key_add, run_ssh_key_list,
     run_ssh_key_revoke, run_ssh_login, run_use_server, run_web_login, run_whoami,
-    save_server_login, validate_server_url,
+    save_server_login_with_issuer, validate_server_url,
 };
 
 #[derive(Args, Debug)]
@@ -76,6 +76,9 @@ pub struct LoginArgs {
     /// Optional username hint for --ssh challenge
     #[arg(long, requires = "ssh")]
     pub username: Option<String>,
+    /// Optional OAuth/PQ JWS issuer URL for shared CLI session cache
+    #[arg(long)]
+    pub issuer: Option<String>,
     /// Allow plain http:// for non-loopback servers
     #[arg(long)]
     pub insecure_http: bool,
@@ -299,11 +302,12 @@ pub async fn run_login(
         resolve_direct_login_token(args.token.as_deref())?
     };
 
-    let saved = save_server_login(
+    let saved = save_server_login_with_issuer(
         &ctx,
         name,
         &url,
         token,
+        args.issuer,
         args.insecure_http,
         args.set_default,
     )?;

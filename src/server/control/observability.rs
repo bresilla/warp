@@ -7,9 +7,15 @@ use tracing_subscriber::{EnvFilter, prelude::*};
 pub fn init(args: &Args) -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("warp_control=info,tower_http=info,sqlx=warn"));
+    let use_json = args.json_logs
+        || oath::observability::resolve_log_format("WARP") == oath::observability::LogFormat::Json;
+    let endpoint = args
+        .otlp_endpoint
+        .clone()
+        .or_else(|| oath::observability::otlp_endpoint("WARP"));
 
-    let Some(endpoint) = args.otlp_endpoint.as_ref() else {
-        init_fmt_only(args.json_logs, filter);
+    let Some(endpoint) = endpoint else {
+        init_fmt_only(use_json, filter);
         return Ok(());
     };
 
@@ -24,7 +30,7 @@ pub fn init(args: &Args) -> anyhow::Result<()> {
     let tracer = provider.tracer("warp-control");
     opentelemetry::global::set_tracer_provider(provider);
 
-    if args.json_logs {
+    if use_json {
         tracing_subscriber::registry()
             .with(filter)
             .with(tracing_subscriber::fmt::layer().json().with_target(true))

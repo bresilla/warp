@@ -41,6 +41,7 @@ pub struct AgentConfig {
     pub relay_urls: Option<String>,
     pub keep_alive: bool,
     pub no_encrypt_state: bool,
+    pub declarative: Option<crate::client::core::DeclarativeAgentConfig>,
 }
 
 impl AgentConfig {
@@ -58,6 +59,7 @@ impl AgentConfig {
             relay_urls: None,
             keep_alive: false,
             no_encrypt_state: false,
+            declarative: None,
         }
     }
 

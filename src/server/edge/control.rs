@@ -9,6 +9,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::server::edge::agent_accept::{AuthStore, TunnelAuth};
+use crate::server::edge::https::{ForwardAuthConfig, LoadedForwardAuth};
 use crate::server::edge::metrics::EdgeMetrics;
 use crate::server::edge::tcp::TcpMappingManager;
 use crate::server::edge::usage::UsageMeter;
@@ -70,6 +71,10 @@ struct HeartbeatTunnelAuth {
     basic_auth_user: Option<String>,
     #[serde(default)]
     basic_auth_password_hash: Option<String>,
+    #[serde(default)]
+    http_proxy: bool,
+    #[serde(default)]
+    forward_auth: Option<ForwardAuthConfig>,
     #[serde(default)]
     redirect_rules: Vec<RedirectRule>,
     #[serde(default)]
@@ -361,6 +366,19 @@ pub fn spawn_heartbeat_loop(
                         for m in &maps {
                             mappings.push((t.subdomain.clone(), t.tunnel_id.clone(), m.clone()));
                         }
+                        let forward_auth =
+                            t.forward_auth
+                                .and_then(|fa_cfg| match LoadedForwardAuth::from_config(&fa_cfg) {
+                                    Ok(loaded) => Some(Arc::new(loaded)),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            ?e,
+                                            subdomain = %t.subdomain,
+                                            "invalid per-tunnel forward_auth config; ignoring"
+                                        );
+                                        None
+                                    }
+                                });
                         auth.insert(
                             &t.subdomain,
                             TunnelAuth {
@@ -370,6 +388,8 @@ pub fn spawn_heartbeat_loop(
                                 protocol: t.protocol,
                                 basic_auth_user: t.basic_auth_user,
                                 basic_auth_password_hash: t.basic_auth_password_hash,
+                                http_proxy: t.http_proxy,
+                                forward_auth,
                                 redirect_rules: t.redirect_rules,
                                 port_mappings: maps,
                             },

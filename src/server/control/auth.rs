@@ -20,7 +20,7 @@ pub struct AuthError(pub StatusCode, pub &'static str);
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        (self.0, self.1).into_response()
+        crate::server::control::http::json_error(self.0, self.1)
     }
 }
 

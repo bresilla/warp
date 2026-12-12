@@ -38,7 +38,10 @@ pub mod tunnel;
 #[cfg(feature = "managed")]
 pub mod ws_client;
 
-pub use agent_config::{WarpConfig, load_dns, load_firewall};
+pub use agent_config::{
+    DeclarativeAgentConfig, DeclarativeReconcileReport, DeclarativeServeConfig, WarpConfig,
+    load_dns, load_firewall,
+};
 pub use cloud_relay_meter::CloudRelayMeter;
 pub use effective_config::{EffectiveAgentConfigState, EffectiveConfigStore};
 pub use secret_store::{

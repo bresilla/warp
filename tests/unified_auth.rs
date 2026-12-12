@@ -1053,7 +1053,8 @@ audience = "warp"
         .unwrap();
     assert_eq!(verify_resp.status(), StatusCode::UNAUTHORIZED);
     let body = read_json(verify_resp).await;
-    assert_eq!(body["error"], "unregistered SSH key");
+    assert_eq!(body["error"], "unauthorized");
+    assert_eq!(body["message"], "unregistered SSH key");
 
     // Challenge validator refuses malicious namespace from server before signing
     let evil_challenge = SshChallengeResponse {

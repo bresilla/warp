@@ -45,7 +45,7 @@ use anyhow::Context;
 use secrecy::ExposeSecret;
 
 use crate::server::audit::{
-    AuditConfig, AuditSink, AuditStream, PostgresPgSink, S3AuditArchiveStream, WebhookStream,
+    AuditConfig, AuditSink, AuditStream, S3AuditArchiveStream, SqliteAuditSink, WebhookStream,
     start_worker,
 };
 use crate::server::control::admin::AdminState;
@@ -115,7 +115,7 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
     let hmac_key = audit_config.hmac_key.clone();
 
     let sinks: Vec<Box<dyn AuditSink>> =
-        vec![Box::new(PostgresPgSink::new(pool.clone(), hmac_key))];
+        vec![Box::new(SqliteAuditSink::new(pool.clone(), hmac_key))];
 
     let mut streams: Vec<Box<dyn AuditStream>> = Vec::new();
     if let Some(url) = audit_config.webhook_url.clone() {
@@ -146,12 +146,14 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
     if let Some(rev_url) = state.user_auth.revocations_url.clone() {
         tracing::info!(revocations_url = %rev_url, "spawning upstream revocation poller");
         let poll_pool = state.pool.clone();
-        oath::revocation::spawn_revocation_poller(
+        let cursor_path = revocation_cursor_path(args.database_url_str());
+        oath::revocation::spawn_revocation_poller_with_cursor(
             oath::revocation::RevocationPollerConfig {
                 url: rev_url,
                 bearer_token: None,
                 interval: std::time::Duration::from_secs(30),
             },
+            cursor_path,
             move |entries| {
                 let pool = poll_pool.clone();
                 async move {
@@ -248,4 +250,24 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
     });
 
     http::serve(state).await
+}
+
+fn revocation_cursor_path(database_url: &str) -> Option<std::path::PathBuf> {
+    if database_url.contains(":memory:") {
+        return None;
+    }
+    let raw = database_url
+        .strip_prefix("sqlite://")
+        .or_else(|| database_url.strip_prefix("sqlite:"))
+        .unwrap_or(database_url);
+    let path_part = raw.split('?').next().unwrap_or(raw).trim();
+    if path_part.is_empty() || path_part == ":memory:" {
+        return None;
+    }
+    let parent = std::path::Path::new(path_part).parent()?;
+    if parent.as_os_str().is_empty() {
+        Some(std::path::PathBuf::from("revocations.cursor"))
+    } else {
+        Some(parent.join("revocations.cursor"))
+    }
 }

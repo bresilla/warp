@@ -11,6 +11,7 @@ use axum::{Json, Router};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::server::control::http::json_error;
 use crate::server::control::service_auth::ServiceAuthError;
 use crate::server::control::state::AppState;
 use crate::server::control::user_auth::{
@@ -135,7 +136,11 @@ pub async fn serve(bind: &str, state: AdminState) -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "admin API listening");
-    axum::serve(listener, router).await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -145,8 +150,8 @@ async fn health_handler(
 ) -> Response {
     match verify_service_or_user(&state, req).await {
         Ok(Some(user)) => {
-            if let Err((c, m)) = require_warp_access(&user, &["*"], &[], false, false) {
-                return (c, m).into_response();
+            if !user.has_any_read_access() {
+                return json_error(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
             }
         }
         Ok(None) => {}
@@ -168,8 +173,8 @@ async fn ready_handler(
 ) -> Response {
     match verify_service_or_user(&state, req).await {
         Ok(Some(user)) => {
-            if let Err((c, m)) = require_warp_access(&user, &["*"], &[], false, false) {
-                return (c, m).into_response();
+            if !user.has_any_read_access() {
+                return json_error(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
             }
         }
         Ok(None) => {}
@@ -206,12 +211,12 @@ async fn validate_network_handler(
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(?e, "db error in validate_network");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db error");
             }
         };
 
     let Some((organization_id, version)) = row else {
-        return (StatusCode::NOT_FOUND, "network not found").into_response();
+        return json_error(StatusCode::NOT_FOUND, "network not found");
     };
 
     if let Some(ref user) = user {
@@ -220,7 +225,7 @@ async fn validate_network_handler(
         let org_refs: Vec<&str> = orgs.iter().map(String::as_str).collect();
         let net_refs: Vec<&str> = nets.iter().map(String::as_str).collect();
         if let Err((c, m)) = require_warp_access(user, &org_refs, &net_refs, false, false) {
-            return (c, m).into_response();
+            return json_error(c, m);
         }
     }
 
@@ -233,7 +238,7 @@ async fn validate_network_handler(
             Ok(c) => c,
             Err(e) => {
                 tracing::error!(?e, "db error counting devices");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db error");
             }
         };
 
@@ -263,14 +268,14 @@ async fn register_device_handler(
         let org_refs: Vec<&str> = orgs.iter().map(String::as_str).collect();
         let net_refs: Vec<&str> = nets.iter().map(String::as_str).collect();
         if let Err((c, m)) = require_warp_access(user, &org_refs, &net_refs, true, false) {
-            return (c, m).into_response();
+            return json_error(c, m);
         }
     }
     let expires_in = match crate::server::control::device_handlers::resolve_expires_in_input(
         parsed.expires_in.as_deref(),
     ) {
         Ok(value) => value,
-        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
     };
 
     let outcome = crate::server::control::register::register_device(
@@ -297,7 +302,7 @@ async fn register_device_handler(
 
     match outcome {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err((code, msg)) => (code, msg).into_response(),
+        Err((code, msg)) => json_error(code, msg),
     }
 }
 
@@ -651,10 +656,10 @@ async fn parse_admin_json<T: serde::de::DeserializeOwned>(
         .map(|c| c.0.ip().to_canonical());
     let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
-        .map_err(|_| Box::new(StatusCode::BAD_REQUEST.into_response()))?;
+        .map_err(|_| Box::new(json_error(StatusCode::BAD_REQUEST, "invalid body")))?;
     let user = verify_admin_credentials(&state, &method, &path, &headers, &body, peer_ip).await?;
     let parsed: T = serde_json::from_slice(&body)
-        .map_err(|_| Box::new((StatusCode::BAD_REQUEST, "invalid json").into_response()))?;
+        .map_err(|_| Box::new(json_error(StatusCode::BAD_REQUEST, "invalid json")))?;
     Ok((parsed, state, user))
 }
 
@@ -700,7 +705,7 @@ async fn posture_attributes_handler(
         Err(resp) => return *resp,
     };
     if endpoint_id.is_empty() {
-        return (StatusCode::BAD_REQUEST, "endpoint_id query param required").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "endpoint_id query param required");
     }
     if let Err(resp) =
         enforce_user_endpoint_access(&state, user.as_ref(), &endpoint_id, false).await
@@ -714,7 +719,7 @@ async fn posture_attributes_handler(
         }
         Err(e) => {
             tracing::warn!(?e, %endpoint_id, "posture attributes load failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
         }
     }
 }
@@ -732,7 +737,7 @@ async fn audit_ingest_handler(
         .map(|c| c.0.ip().to_canonical());
     let body = match axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await {
         Ok(b) => b,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid body"),
     };
 
     let user =
@@ -743,18 +748,18 @@ async fn audit_ingest_handler(
     if let Some(ref u) = user
         && !u.admin
     {
-        return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
+        return json_error(StatusCode::FORBIDDEN, "admin privileges required");
     }
 
     let parsed: crate::server::audit::AuditIngestRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, format!("invalid json: {e}")).into_response();
+            return json_error(StatusCode::BAD_REQUEST, format!("invalid json: {e}"));
         }
     };
 
     if parsed.events.is_empty() {
-        return (StatusCode::BAD_REQUEST, "events array required").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "events array required");
     }
 
     for event in parsed.events {
@@ -798,7 +803,7 @@ async fn verify_admin_credentials(
                 .map_err(|e: ServiceAuthError| Box::new(e.into_response()))?;
             Ok(None)
         }
-        Err((c, m)) => Err(Box::new((c, m).into_response())),
+        Err((c, m)) => Err(Box::new(json_error(c, m))),
     }
 }
 
@@ -815,7 +820,7 @@ async fn verify_service_or_user(
         .map(|c| c.0.ip().to_canonical());
     let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
-        .map_err(|_| Box::new(StatusCode::BAD_REQUEST.into_response()))?;
+        .map_err(|_| Box::new(json_error(StatusCode::BAD_REQUEST, "invalid body")))?;
     verify_admin_credentials(state, &method, &path, &headers, &body, peer_ip).await
 }
 
@@ -833,14 +838,15 @@ async fn enforce_user_endpoint_access(
     }
     let scope = resolve_device_scope(&state.pool, endpoint_id)
         .await
-        .map_err(|(c, m)| Box::new((c, m).into_response()))?;
+        .map_err(|(c, m)| Box::new(json_error(c, m)))?;
     let Some(scope) = scope else {
-        return Err(Box::new(
-            (StatusCode::FORBIDDEN, "insufficient WarpAccess permissions").into_response(),
-        ));
+        return Err(Box::new(json_error(
+            StatusCode::FORBIDDEN,
+            "insufficient WarpAccess permissions",
+        )));
     };
     let orgs = scope.org_candidates();
     let nets = scope.network_candidates();
     require_warp_access(user, &orgs, &nets, write, false)
-        .map_err(|(c, m)| Box::new((c, m).into_response()))
+        .map_err(|(c, m)| Box::new(json_error(c, m)))
 }

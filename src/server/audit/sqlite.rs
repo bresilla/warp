@@ -5,12 +5,12 @@ use crate::server::audit::chain::{GENESIS_HASH, chain_events};
 use crate::server::audit::event::AuditEvent;
 use crate::server::audit::sink::AuditSink;
 
-pub struct PostgresPgSink {
+pub struct SqliteAuditSink {
     pool: SqlitePool,
     hmac_key: Vec<u8>,
 }
 
-impl PostgresPgSink {
+impl SqliteAuditSink {
     pub fn new(pool: SqlitePool, hmac_key: Vec<u8>) -> Self {
         Self { pool, hmac_key }
     }
@@ -107,7 +107,7 @@ impl PostgresPgSink {
 }
 
 #[async_trait]
-impl AuditSink for PostgresPgSink {
+impl AuditSink for SqliteAuditSink {
     fn name(&self) -> &str {
         "sqlite"
     }

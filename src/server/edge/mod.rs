@@ -273,7 +273,9 @@ fn init_logging(json: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,warp_edge=debug"));
     let sub = tracing_subscriber::fmt().with_env_filter(filter);
-    if json {
+    let use_json = json
+        || oath::observability::resolve_log_format("WARP") == oath::observability::LogFormat::Json;
+    if use_json {
         sub.json().init();
     } else {
         sub.init();
@@ -336,7 +338,9 @@ async fn run(cfg: RunConfig) -> anyhow::Result<()> {
     if let Some(ref until) = *cert_valid_until.read() {
         tracing::info!(cert_valid_until = %until, "TLS certificate loaded");
     }
-    let acceptor = SharedTlsAcceptor::new(https::build_tls_acceptor(&cert_pem, &key_pem)?);
+    let enable_h2 = proxy_auth.is_http_proxy_enabled();
+    let acceptor =
+        SharedTlsAcceptor::new(https::build_tls_acceptor(&cert_pem, &key_pem, enable_h2)?);
     if let Some((acme_cfg, challenges)) = acme_handle {
         let renew_acceptor = acceptor.clone();
         let renew_valid_until = cert_valid_until.clone();
@@ -345,7 +349,8 @@ async fn run(cfg: RunConfig) -> anyhow::Result<()> {
             acme_cfg,
             challenges,
             Duration::from_secs(12 * 3600),
-            move |new_cert, new_key| match https::build_tls_acceptor(&new_cert, &new_key) {
+            move |new_cert, new_key| match https::build_tls_acceptor(&new_cert, &new_key, enable_h2)
+            {
                 Ok(new_acceptor) => {
                     *renew_valid_until.write() = https::cert_valid_until(&new_cert);
                     renew_acceptor.swap(new_acceptor);

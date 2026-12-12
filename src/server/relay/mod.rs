@@ -86,13 +86,16 @@ pub struct RunArgs {
 }
 
 pub async fn run_cli(cli: RelayArgs) -> anyhow::Result<()> {
-    let _ =
-        tracing_subscriber::fmt()
-            .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                EnvFilter::new("info,warp::server::relay=debug,iroh_relay=info")
-            }))
-            .with_writer(std::io::stderr)
-            .try_init();
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,warp::server::relay=debug,iroh_relay=info"));
+    let sub = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
+    if oath::observability::resolve_log_format("WARP") == oath::observability::LogFormat::Json {
+        let _ = sub.json().try_init();
+    } else {
+        let _ = sub.try_init();
+    }
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 

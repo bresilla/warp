@@ -14,7 +14,7 @@ use crate::server::control::token_hash::hash_token;
 type RegistrationTokenRow = (String, String, String, bool, Option<String>);
 
 fn err(code: StatusCode, msg: &str) -> Response {
-    (code, Json(json!({ "error": msg }))).into_response()
+    crate::server::control::http::json_error(code, msg)
 }
 
 fn internal_err(ctx: &str, e: impl std::fmt::Display) -> Response {

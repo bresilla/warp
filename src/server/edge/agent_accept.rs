@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 const MAX_CTRL_LINE_BYTES: u64 = 16 * 1024;
 
+use crate::server::edge::https::LoadedForwardAuth;
 use crate::server::edge::metrics::EdgeMetrics;
 use crate::server::edge::registry::{TunnelRegistry, TunnelSlot};
 use crate::server::edge::transport::QuicAgentTransport;
@@ -75,6 +76,8 @@ pub struct TunnelAuth {
     pub protocol: String,
     pub basic_auth_user: Option<String>,
     pub basic_auth_password_hash: Option<String>,
+    pub http_proxy: bool,
+    pub forward_auth: Option<Arc<LoadedForwardAuth>>,
     pub redirect_rules: Vec<RedirectRule>,
     pub port_mappings: Vec<PortMapping>,
 }
@@ -182,6 +185,8 @@ async fn handle_agent(
             basic_auth_password_hash: meta
                 .as_ref()
                 .and_then(|m| m.basic_auth_password_hash.clone()),
+            http_proxy: meta.as_ref().is_some_and(|m| m.http_proxy),
+            forward_auth: meta.as_ref().and_then(|m| m.forward_auth.clone()),
             redirect_rules: meta
                 .as_ref()
                 .map(|m| m.redirect_rules.clone())
@@ -272,6 +277,8 @@ mod tests {
             protocol: "https".into(),
             basic_auth_user: None,
             basic_auth_password_hash: None,
+            http_proxy: false,
+            forward_auth: None,
             redirect_rules: Vec::new(),
             port_mappings: Vec::new(),
         }

@@ -41,6 +41,12 @@ pub struct RunArgs {
     pub keep_alive: bool,
     #[arg(long, env = "WARP_NO_ENCRYPT_STATE")]
     pub no_encrypt_state: bool,
+    /// Optional declarative agent config JSON path (defaults to /etc/warp/agent.json when present)
+    #[arg(long, env = "WARP_AGENT_CONFIG")]
+    pub agent_config: Option<std::path::PathBuf>,
+    /// Optional control plane URL override
+    #[arg(long, env = "WARP_CONTROL_URL")]
+    pub control_url: Option<String>,
     /// Name this node presents to peers.
     ///
     /// Falls back to `HOSTNAME`/`COMPUTERNAME` when unset, which is what the
@@ -61,7 +67,9 @@ pub fn init_logging(cli: &DaemonCli) -> Option<tracing_appender::non_blocking::W
     }
 
     let sub = tracing_subscriber::fmt().with_env_filter(filter);
-    if cli.json_logs {
+    let use_json = cli.json_logs
+        || oath::observability::resolve_log_format("WARP") == oath::observability::LogFormat::Json;
+    if use_json {
         let _ = sub.json().try_init();
     } else {
         let _ = sub.try_init();
@@ -180,6 +188,14 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::client::agent::runt
         .filter(|h| !h.trim().is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok())
         .or_else(|| std::env::var("COMPUTERNAME").ok());
+    let declarative = crate::client::core::DeclarativeAgentConfig::load_from_env_or_default(
+        args.agent_config.as_deref(),
+        args.control_url.as_deref(),
+    )
+    .unwrap_or_else(|e| {
+        tracing::warn!(?e, "failed to load declarative agent config");
+        None
+    });
     crate::client::agent::runtime::AgentConfig {
         state_dir: paths.root().to_path_buf(),
         hostname,
@@ -193,6 +209,7 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::client::agent::runt
         relay_urls: args.relay_urls,
         keep_alive: args.keep_alive,
         no_encrypt_state: args.no_encrypt_state,
+        declarative,
     }
 }
 

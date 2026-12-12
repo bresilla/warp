@@ -72,6 +72,20 @@ impl UserIdentity {
         self.permissions.network_perms(self.admin, network)
     }
 
+    pub fn has_any_read_access(&self) -> bool {
+        self.admin
+            || self
+                .permissions
+                .orgs
+                .values()
+                .any(|p| p.read || p.write || p.admin)
+            || self
+                .permissions
+                .networks
+                .values()
+                .any(|p| p.read || p.write || p.admin)
+    }
+
     pub fn allows_warp_access(
         &self,
         org_candidates: &[&str],
@@ -585,7 +599,7 @@ async fn mint_user_token(
 }
 
 fn json_err(code: StatusCode, msg: impl Into<String>) -> Response {
-    (code, Json(json!({ "error": msg.into() }))).into_response()
+    crate::server::control::http::json_error(code, msg)
 }
 
 pub async fn upsert_revocation_tombstone(

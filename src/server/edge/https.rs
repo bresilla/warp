@@ -20,7 +20,7 @@ use axum::http::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -39,6 +39,7 @@ use tokio_rustls::server::TlsStream;
 use zeroize::Zeroizing;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_HTTPS: usize = 2048;
@@ -77,11 +78,15 @@ impl SharedTlsAcceptor {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ForwardAuthConfig {
     pub url: String,
+    #[serde(default)]
     pub copy_headers: Vec<String>,
+    #[serde(default)]
     pub shared_secret_file: Option<PathBuf>,
+    #[serde(default)]
     pub login_redirect: Option<String>,
 }
 
@@ -91,6 +96,17 @@ pub struct LoadedForwardAuth {
     pub shared_secret: Option<Zeroizing<String>>,
     pub login_redirect: Option<String>,
     client: reqwest::Client,
+}
+
+impl std::fmt::Debug for LoadedForwardAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedForwardAuth")
+            .field("url", &self.url)
+            .field("copy_headers", &self.copy_headers)
+            .field("shared_secret", &self.shared_secret.is_some())
+            .field("login_redirect", &self.login_redirect)
+            .finish()
+    }
 }
 
 impl LoadedForwardAuth {
@@ -259,14 +275,22 @@ async fn handle_https_client(
         bail!("missing auth metadata for tunnel {}", slot.subdomain);
     }
 
-    if proxy_auth.is_http_proxy_enabled() {
+    let tunnel_fa = tunnel_auth.as_ref().and_then(|t| t.forward_auth.clone());
+    let tunnel_http_proxy = tunnel_auth.as_ref().is_some_and(|t| t.http_proxy);
+    let effective_proxy_auth = EdgeProxyAuth {
+        forward_auth: tunnel_fa.or_else(|| proxy_auth.forward_auth.clone()),
+        token_verifier: proxy_auth.token_verifier.clone(),
+        jwks_url: proxy_auth.jwks_url.clone(),
+    };
+
+    if effective_proxy_auth.is_http_proxy_enabled() || tunnel_http_proxy {
         return serve_http_reverse_proxy(
             tls,
             peer,
             host,
             slot.tunnel_id.clone(),
             transport,
-            proxy_auth,
+            effective_proxy_auth,
             control,
             metrics,
         )
@@ -633,8 +657,14 @@ async fn serve_http_reverse_proxy(
             let path = req.uri().path().to_string();
 
             let (mut parts, body) = req.into_parts();
-            let req_bytes = match body.collect().await {
+            let req_bytes = match Limited::new(body, MAX_PROXY_BODY_BYTES).collect().await {
                 Ok(c) => c.to_bytes(),
+                Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+                    return Ok::<_, hyper::Error>(plain_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Payload Too Large\n",
+                    ));
+                }
                 Err(_) => {
                     return Ok::<_, hyper::Error>(plain_response(
                         StatusCode::BAD_REQUEST,
@@ -891,7 +921,11 @@ fn parse_http_request_line(buf: &[u8]) -> Option<(String, String)> {
     Some((method, path))
 }
 
-pub fn build_tls_acceptor(cert_pem: &str, key_pem: &str) -> anyhow::Result<TlsAcceptor> {
+pub fn build_tls_acceptor(
+    cert_pem: &str,
+    key_pem: &str,
+    enable_h2: bool,
+) -> anyhow::Result<TlsAcceptor> {
     let mut cert_reader = std::io::Cursor::new(cert_pem.as_bytes());
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
         .collect::<Result<Vec<_>, _>>()
@@ -908,7 +942,11 @@ pub fn build_tls_acceptor(cert_pem: &str, key_pem: &str) -> anyhow::Result<TlsAc
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("rustls ServerConfig")?;
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.alpn_protocols = if enable_h2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 

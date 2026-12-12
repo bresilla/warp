@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::server::common::HDR_ENDPOINT_ID;
 use crate::server::control::auth::{AuthError, AuthedRequest, authenticate};
 use crate::server::control::device_labels::{labels_to_json, merge_labels, normalize_labels};
+use crate::server::control::http::json_error;
 use crate::server::control::pg_notify;
 use crate::server::control::state::SharedState;
 use crate::server::control::user_auth::{
@@ -105,7 +106,7 @@ pub async fn get_device_labels_handler(
     let method = req.method().as_str().to_string();
     let auth = match authenticate_device_or_user(&state, req, &method, &path, false).await {
         Ok(a) => a,
-        Err((c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return json_error(c, m),
     };
 
     let row: Option<(String,)> =
@@ -116,7 +117,7 @@ pub async fn get_device_labels_handler(
             .unwrap_or(None);
 
     let Some((labels_str,)) = row else {
-        return (StatusCode::NOT_FOUND, "device not found").into_response();
+        return json_error(StatusCode::NOT_FOUND, "device not found");
     };
     let labels: Value = serde_json::from_str(&labels_str).unwrap_or_default();
 
@@ -131,16 +132,16 @@ pub async fn patch_device_labels_handler(
     let method = req.method().as_str().to_string();
     let auth = match authenticate_device_or_user(&state, req, &method, &path, true).await {
         Ok(a) => a,
-        Err((c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return json_error(c, m),
     };
 
     let patch: PatchDeviceLabelsBody = match serde_json::from_slice(&auth.body) {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid json"),
     };
 
     if patch.labels.is_empty() {
-        return (StatusCode::BAD_REQUEST, "at least one label required").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "at least one label required");
     }
 
     match merge_device_labels(
@@ -152,7 +153,7 @@ pub async fn patch_device_labels_handler(
     .await
     {
         Ok(labels) => (StatusCode::OK, Json(labels)).into_response(),
-        Err((code, msg)) => (code, msg).into_response(),
+        Err((code, msg)) => json_error(code, msg),
     }
 }
 
@@ -164,17 +165,17 @@ pub async fn patch_device_expiry_handler(
     let method = req.method().as_str().to_string();
     let auth = match authenticate_device_or_user(&state, req, &method, &path, true).await {
         Ok(a) => a,
-        Err((c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return json_error(c, m),
     };
 
     let patch: PatchDeviceExpiryBody = match serde_json::from_slice(&auth.body) {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid json"),
     };
 
     let ttl_seconds = match resolve_expires_in_input(patch.expires_in.as_deref()) {
         Ok(v) => v,
-        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
 
     let result = sqlx::query(
@@ -190,9 +191,7 @@ pub async fn patch_device_expiry_handler(
     .await;
 
     match result {
-        Ok(r) if r.rows_affected() == 0 => {
-            (StatusCode::NOT_FOUND, "device not found").into_response()
-        }
+        Ok(r) if r.rows_affected() == 0 => json_error(StatusCode::NOT_FOUND, "device not found"),
         Ok(_) => {
             let _ = sqlx::query(
                 "UPDATE organization SET snapshot_version = snapshot_version + 1 WHERE id = $1",
@@ -205,7 +204,7 @@ pub async fn patch_device_expiry_handler(
         }
         Err(e) => {
             tracing::error!(?e, "patch_device_expiry db update failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
         }
     }
 }
@@ -279,12 +278,12 @@ pub async fn get_device_tags_handler(
     let method = req.method().as_str().to_string();
     let auth = match authenticate_device_or_user(&state, req, &method, &path, false).await {
         Ok(a) => a,
-        Err((c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return json_error(c, m),
     };
 
     match list_device_tags(&state.pool, &auth.endpoint_id).await {
         Ok(tags) => (StatusCode::OK, Json(serde_json::json!({ "tags": tags }))).into_response(),
-        Err((code, msg)) => (code, msg).into_response(),
+        Err((code, msg)) => json_error(code, msg),
     }
 }
 
@@ -296,12 +295,12 @@ pub async fn patch_device_tags_handler(
     let method = req.method().as_str().to_string();
     let auth = match authenticate_device_or_user(&state, req, &method, &path, true).await {
         Ok(a) => a,
-        Err((c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return json_error(c, m),
     };
 
     let patch: PatchDeviceTagsBody = match serde_json::from_slice(&auth.body) {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid json"),
     };
 
     let add: Vec<String> = patch
@@ -318,7 +317,7 @@ pub async fn patch_device_tags_handler(
         .collect();
 
     if add.is_empty() && remove.is_empty() {
-        return (StatusCode::BAD_REQUEST, "add or remove at least one tag").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "add or remove at least one tag");
     }
 
     let touched: Vec<String> = add.iter().chain(remove.iter()).cloned().collect();
@@ -331,7 +330,7 @@ pub async fn patch_device_tags_handler(
     .await
     {
         Ok(()) => {}
-        Err((code, msg)) => return (code, msg).into_response(),
+        Err((code, msg)) => return json_error(code, msg),
     }
 
     match apply_device_tag_changes(
@@ -345,7 +344,7 @@ pub async fn patch_device_tags_handler(
     .await
     {
         Ok(tags) => (StatusCode::OK, Json(serde_json::json!({ "tags": tags }))).into_response(),
-        Err((code, msg)) => (code, msg).into_response(),
+        Err((code, msg)) => json_error(code, msg),
     }
 }
 

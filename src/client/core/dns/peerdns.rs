@@ -25,10 +25,10 @@ pub fn owned_forward_name(
     suffix: &str,
     routes: &RoutingTable,
 ) -> bool {
+    let trimmed = name_str.trim_end_matches('.');
     name_in_suffix(qname, suffix)
-        || routes
-            .lookup_hostname_route(name_str.trim_end_matches('.'))
-            .is_some()
+        || routes.has_static_dns_record(trimmed)
+        || routes.lookup_hostname_route(trimmed).is_some()
 }
 
 pub fn parse_in_addr_arpa(qname: &Name) -> Option<Ipv4Addr> {
