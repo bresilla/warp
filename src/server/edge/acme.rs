@@ -24,7 +24,7 @@ const DOMAINS_FILE: &str = "domains.txt";
 /// Renew when fewer than this many days remain until expiry.
 const RENEW_WITHIN_DAYS: i64 = 30;
 
-type ChallengeMap = Arc<DashMap<String, String>>;
+pub type ChallengeMap = Arc<DashMap<String, String>>;
 
 #[derive(Clone)]
 pub struct AcmeConfig {
@@ -61,7 +61,17 @@ impl AcmeConfig {
 }
 
 /// Obtain or load a cached certificate; spawn HTTP-01 challenge listener on :80.
+#[allow(dead_code)]
 pub async fn obtain_or_load(cfg: &AcmeConfig) -> anyhow::Result<(String, String)> {
+    let (cert, key, _challenges) = obtain_or_load_with_challenges(cfg).await?;
+    Ok((cert, key))
+}
+
+/// Obtain or load a cached certificate, returning the live HTTP-01 challenge map
+/// for background certificate renewals.
+pub async fn obtain_or_load_with_challenges(
+    cfg: &AcmeConfig,
+) -> anyhow::Result<(String, String, ChallengeMap)> {
     std::fs::create_dir_all(&cfg.dir)
         .with_context(|| format!("create ACME dir {}", cfg.dir.display()))?;
 
@@ -75,7 +85,7 @@ pub async fn obtain_or_load(cfg: &AcmeConfig) -> anyhow::Result<(String, String)
             dir = %cfg.dir.display(),
             "using cached ACME certificate"
         );
-        return Ok((cert, key));
+        return Ok((cert, key, challenges));
     }
 
     tracing::info!(
@@ -83,9 +93,54 @@ pub async fn obtain_or_load(cfg: &AcmeConfig) -> anyhow::Result<(String, String)
         staging = cfg.staging,
         "requesting Let's Encrypt certificate via HTTP-01"
     );
-    let (cert, key) = order_certificate(cfg, challenges).await?;
+    let (cert, key) = order_certificate(cfg, challenges.clone()).await?;
     save_cached(cfg, &cert, &key)?;
-    Ok((cert, key))
+    Ok((cert, key, challenges))
+}
+
+/// Periodically checks the cached ACME certificate and renews it when <30 days remain.
+pub fn spawn_renewal_loop<F>(
+    cfg: AcmeConfig,
+    challenges: ChallengeMap,
+    check_interval: Duration,
+    on_renewed: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(String, String) + Send + Sync + 'static,
+{
+    let period = check_interval.max(Duration::from_secs(60));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let cert_path = cfg.dir.join(CERT_FILE);
+            let should_renew = match std::fs::read_to_string(&cert_path) {
+                Ok(cert) => needs_renewal(&cert),
+                Err(_) => true,
+            };
+            if !should_renew {
+                continue;
+            }
+            tracing::info!(
+                domains = ?cfg.domains,
+                "ACME certificate expiring within {RENEW_WITHIN_DAYS} days - renewing in background"
+            );
+            match order_certificate(&cfg, challenges.clone()).await {
+                Ok((new_cert, new_key)) => {
+                    if let Err(e) = save_cached(&cfg, &new_cert, &new_key) {
+                        tracing::error!(?e, "failed to persist renewed ACME certificate");
+                    }
+                    on_renewed(new_cert, new_key);
+                    tracing::info!(domains = ?cfg.domains, "ACME certificate renewed and hot-reloaded");
+                }
+                Err(e) => {
+                    tracing::warn!(?e, domains = ?cfg.domains, "background ACME renewal failed; will retry");
+                }
+            }
+        }
+    })
 }
 
 fn load_cached_if_fresh(cfg: &AcmeConfig) -> anyhow::Result<Option<(String, String)>> {
@@ -116,7 +171,7 @@ fn load_cached_if_fresh(cfg: &AcmeConfig) -> anyhow::Result<Option<(String, Stri
     Ok(Some((cert, key)))
 }
 
-fn needs_renewal(cert_pem: &str) -> bool {
+pub fn needs_renewal(cert_pem: &str) -> bool {
     let Some(until) = crate::server::edge::https::cert_valid_until(cert_pem) else {
         return true;
     };

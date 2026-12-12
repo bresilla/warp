@@ -2653,7 +2653,7 @@ mod tests {
                 "--subdomain",
                 "app",
                 "--domain",
-                "bresilla.app",
+                "warp.local",
                 "--edge",
                 id,
                 "--basic-auth-user",

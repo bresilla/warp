@@ -5,9 +5,10 @@ use crate::server::audit::AuditEmitter;
 use ed25519_dalek::SigningKey;
 use sqlx::SqlitePool;
 
-use crate::server::control::config::Args;
+use crate::server::control::config::{Args, TlsConfig};
 use crate::server::control::pg_notify;
 use crate::server::control::posture::PostureGraceMap;
+use crate::server::control::s3::S3Client;
 use crate::server::control::service_auth::ServiceAuth;
 use crate::server::control::user_auth::UserAuthState;
 use crate::server::control::ws_hub::WsHub;
@@ -23,6 +24,8 @@ pub struct AppState {
     pub listen_connected: Arc<AtomicBool>,
     pub posture_grace: PostureGraceMap,
     pub audit: AuditEmitter,
+    pub s3: Option<Arc<S3Client>>,
+    pub tls: Option<TlsConfig>,
 }
 
 impl AppState {
@@ -47,7 +50,19 @@ impl AppState {
             listen_connected: Arc::new(AtomicBool::new(false)),
             posture_grace: crate::server::control::posture::grace_map(),
             audit,
+            s3: None,
+            tls: None,
         }
+    }
+
+    pub fn with_s3(mut self, s3: Option<Arc<S3Client>>) -> Self {
+        self.s3 = s3;
+        self
+    }
+
+    pub fn with_tls(mut self, tls: Option<TlsConfig>) -> Self {
+        self.tls = tls;
+        self
     }
 
     pub async fn evict_stale_devices(self: &Arc<Self>) -> anyhow::Result<()> {

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
 use jiff::Timestamp;
@@ -15,10 +16,11 @@ use tower::ServiceExt;
 
 use warp::client::cli::server_config::{
     ClientConfig, ClientContext, ServerProfile, resolve_server, run_ssh_login, run_use_server,
-    save_client_config, save_server_login, validate_server_url,
+    save_client_config, save_server_login, validate_server_url, validate_ssh_challenge,
 };
 use warp::server::admin::run_migrations;
 use warp::server::audit::{AuditConfig, start_worker};
+use warp::server::control::admin::{AdminState, admin_router};
 use warp::server::control::config::{Args as ServeArgs, AuthFileConfig, ServerFileConfig};
 use warp::server::control::http::public_router;
 use warp::server::control::jwt::{
@@ -26,9 +28,14 @@ use warp::server::control::jwt::{
     WarpAccess, generate_hs512_key_b64, generate_mldsa65_keypair_b64, parse_hmac_key_bytes,
     parse_mldsa65_secret_bytes, unix_now,
 };
+use warp::server::control::s3::S3Client;
 use warp::server::control::state::AppState;
 use warp::server::control::user_auth::{
-    MintedTokenResponse, SshKeyCreatedResponse, SshKeySummary, UserAuthState, WhoamiResponse,
+    MintedTokenResponse, SshChallengeResponse, SshKeyCreatedResponse, SshKeyListResponse,
+    UserAuthState, WhoamiResponse,
+};
+use warp::server::edge::https::{
+    EdgeProxyAuth, LoadedForwardAuth, evaluate_proxy_auth, forward_http_request_over_io,
 };
 
 async fn test_pool() -> SqlitePool {
@@ -523,7 +530,7 @@ audience = "warp"
         .unwrap();
     assert_eq!(del_bob.status(), StatusCode::FORBIDDEN);
 
-    // Alice lists her SSH keys -> admin must be false
+    // Alice lists her SSH keys -> wrapped in {"ssh_keys": [...]} and admin must be false
     let list_resp = http
         .get(format!("{base_url}api/v1/auth/ssh-keys"))
         .header("Authorization", format!("Bearer {alice_tok}"))
@@ -531,21 +538,20 @@ audience = "warp"
         .await
         .unwrap();
     assert_eq!(list_resp.status(), StatusCode::OK);
-    let keys: Vec<SshKeySummary> = list_resp.json().await.unwrap();
-    assert_eq!(keys.len(), 1);
-    assert!(!keys[0].admin);
+    let listed: SshKeyListResponse = list_resp.json().await.unwrap();
+    assert_eq!(listed.ssh_keys.len(), 1);
+    assert!(!listed.ssh_keys[0].admin);
 
-    // End-to-end --ssh login using real `ssh-keygen -Y sign`
-    let minted = run_ssh_login(&base_url, Some(&key_path), Some("alice"))
+    // End-to-end --ssh login using real `ssh-keygen -Y sign` via oath::client::run_ssh_login
+    let minted_token = run_ssh_login(&base_url, Some(&key_path), Some("alice"))
         .await
         .expect("ssh login succeeded");
-    assert_eq!(minted.sub, "alice");
-    assert_eq!(minted.alg, "HS512");
+    assert!(!minted_token.is_empty());
 
     // Verify minted token against whoami
     let who_resp = http
         .get(format!("{base_url}api/v1/auth/whoami"))
-        .header("Authorization", format!("Bearer {}", minted.token))
+        .header("Authorization", format!("Bearer {minted_token}"))
         .send()
         .await
         .unwrap();
@@ -555,14 +561,14 @@ audience = "warp"
     assert!(!who.admin);
     assert_eq!(who.auth_method, "jwt");
 
-    // Alice revokes her key -> subsequent --ssh login fails
+    // Alice revokes her key -> 204 No Content and subsequent --ssh login fails
     let del_alice = http
         .delete(format!("{base_url}api/v1/auth/ssh-keys/{}", created.id))
         .header("Authorization", format!("Bearer {alice_tok}"))
         .send()
         .await
         .unwrap();
-    assert_eq!(del_alice.status(), StatusCode::OK);
+    assert_eq!(del_alice.status(), StatusCode::NO_CONTENT);
 
     let ssh_after_revoke = run_ssh_login(&base_url, Some(&key_path), Some("alice")).await;
     assert!(ssh_after_revoke.is_err());
@@ -626,6 +632,7 @@ fn client_config_permissions_symlink_and_url_security() {
             url: reqwest::Url::parse("http://127.0.0.1:8080/").unwrap(),
             token: None,
             token_file: Some(tok_file),
+            issuer: None,
             insecure_http: false,
         },
     );
@@ -1048,29 +1055,16 @@ audience = "warp"
     let body = read_json(verify_resp).await;
     assert_eq!(body["error"], "unregistered SSH key");
 
-    // Client run_ssh_login refuses malicious namespace from server before signing
-    let evil_app = axum::Router::new().route(
-        "/api/v1/auth/ssh/challenge",
-        axum::routing::post(|| async {
-            axum::Json(serde_json::json!({
-                "challenge_id": "evil-1",
-                "challenge": "a".repeat(64),
-                "namespace": "git",
-                "expires_in": 60
-            }))
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, evil_app).await;
-    });
-    let evil_url = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
-    let err = run_ssh_login(&evil_url, Some(&ed_path), Some("alice"))
-        .await
-        .unwrap_err();
+    // Challenge validator refuses malicious namespace from server before signing
+    let evil_challenge = SshChallengeResponse {
+        challenge_id: "evil-1".into(),
+        challenge: "a".repeat(64),
+        namespace: "git".into(),
+        expires_in: 60,
+    };
+    let err = validate_ssh_challenge(&evil_challenge).unwrap_err();
     assert!(err.to_string().contains("unexpected namespace"));
-    srv.abort();
+    let _ = ed_path;
 }
 
 #[tokio::test]
@@ -2219,5 +2213,921 @@ async fn edge_auth_subdomain_validation_ssh_challenge_cap_and_relay_reuse() {
             .unwrap()
             .status(),
         StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn revocation_webhook_signed_and_admin_jwt_revokes_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let hs512_b64 = generate_hs512_key_b64();
+    let hs512_path = write_temp_file(&dir, "hs512.key", &hs512_b64);
+    let webhook_secret = "super-secret-webhook-hmac-key-0123456789";
+    let webhook_secret_path = write_temp_file(&dir, "rev-webhook.key", webhook_secret);
+
+    let cfg = ServerFileConfig::parse_toml(&format!(
+        r#"
+[auth.token]
+hs512-secret-file = "{}"
+revocation-webhook-secret-file = "{}"
+audience = "warp"
+"#,
+        hs512_path.display(),
+        webhook_secret_path.display()
+    ))
+    .unwrap();
+    let state = make_app_state(cfg.auth).await;
+    let app = public_router(state.clone());
+
+    let (user_tok, user_claims, _) = state
+        .user_auth
+        .verifier
+        .issue(
+            "alice".into(),
+            std::time::Duration::from_secs(600),
+            vec!["warp".into()],
+            ServworksClaims::default(),
+            Some(TokenAlg::Hs512),
+        )
+        .unwrap();
+
+    // Token initially accepted on /api/v1/auth/whoami
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/auth/whoami")
+                .header("Authorization", format!("Bearer {user_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    let payload = serde_json::json!({
+        "jti": user_claims.jti,
+        "subject": "alice",
+        "expires_at": user_claims.exp as i64,
+        "revoked": true
+    })
+    .to_string();
+
+    // Invalid signature is rejected with 401
+    let bad_sig_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/internal/revocations")
+                .header("content-type", "application/json")
+                .header(
+                    oath::token::REVOCATION_SIGNATURE_HEADER,
+                    "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+                )
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_sig_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid HMAC-SHA256 webhook signature revokes the JTI immediately
+    let sig = oath::token::sign_revocation_webhook(webhook_secret.as_bytes(), payload.as_bytes())
+        .unwrap();
+    let rev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/internal/revocations")
+                .header("content-type", "application/json")
+                .header(oath::token::REVOCATION_SIGNATURE_HEADER, sig)
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+
+    // Revoked token is now rejected with 401
+    let denied_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/auth/whoami")
+                .header("Authorization", format!("Bearer {user_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Non-admin Bearer JWT cannot revoke -> 403; admin Bearer JWT can revoke -> 200
+    let (non_admin_tok, _, _) = state
+        .user_auth
+        .verifier
+        .issue(
+            "bob".into(),
+            std::time::Duration::from_secs(600),
+            vec!["warp".into()],
+            ServworksClaims::default(),
+            Some(TokenAlg::Hs512),
+        )
+        .unwrap();
+    let (admin_tok, _, _) = state
+        .user_auth
+        .verifier
+        .issue(
+            "root".into(),
+            std::time::Duration::from_secs(600),
+            vec!["warp".into()],
+            ServworksClaims {
+                admin: true,
+                ..Default::default()
+            },
+            Some(TokenAlg::Hs512),
+        )
+        .unwrap();
+    let payload2 = serde_json::json!({ "jti": "external-jti-2", "revoked": true }).to_string();
+    let forb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/internal/revocations")
+                .header("Authorization", format!("Bearer {non_admin_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload2.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forb.status(), StatusCode::FORBIDDEN);
+
+    let ok_admin = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/internal/revocations")
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_admin.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn healthz_and_readyz_endpoints_return_standard_json() {
+    let state = make_app_state(AuthFileConfig::default()).await;
+    let app = public_router(state);
+
+    let healthz = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(healthz.status(), StatusCode::OK);
+    let hz_json = read_json(healthz).await;
+    assert_eq!(hz_json["status"], "ok");
+    assert_eq!(hz_json["service"], "warp");
+    assert_eq!(hz_json["version"], env!("CARGO_PKG_VERSION"));
+
+    let readyz = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(readyz.status(), StatusCode::OK);
+    let rz_json = read_json(readyz).await;
+    assert_eq!(rz_json["status"], "ready");
+    assert_eq!(rz_json["service"], "warp");
+    assert_eq!(rz_json["db"], true);
+}
+
+#[tokio::test]
+async fn warp_access_rbac_enforces_org_and_network_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let hs512_b64 = generate_hs512_key_b64();
+    let hs512_path = write_temp_file(&dir, "hs512.key", &hs512_b64);
+    let cfg = ServerFileConfig::parse_toml(&format!(
+        r#"
+[auth.token]
+hs512-secret-file = "{}"
+audience = "warp"
+"#,
+        hs512_path.display()
+    ))
+    .unwrap();
+    let state = make_app_state(cfg.auth).await;
+    let app = public_router(state.clone());
+    let admin_app = admin_router(AdminState::new(state.clone(), "test"));
+
+    let org_id = "org-acme-id";
+    let net_id = uuid::Uuid::new_v4();
+    let ep_key = SigningKey::from_bytes(&[33u8; 32]);
+    let endpoint_id = hex::encode(ep_key.verifying_key().to_bytes());
+
+    sqlx::query("INSERT INTO organization (id, name, slug) VALUES ($1, 'Acme', 'acme')")
+        .bind(org_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO networks (id, organization_id, name, cidr, mtu) \
+         VALUES ($1, $2, 'prod', '10.7.0.0/24', 1280)",
+    )
+    .bind(net_id.to_string())
+    .bind(org_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (endpoint_id, organization_id, name, tenant_ipv6, labels) \
+         VALUES ($1, $2, 'node-1', 'fd00::1', '{\"env\":\"prod\"}')",
+    )
+    .bind(&endpoint_id)
+    .bind(org_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_memberships (network_id, endpoint_id, assigned_ip, status) \
+         VALUES ($1, $2, '10.7.0.2', 'active')",
+    )
+    .bind(net_id.to_string())
+    .bind(&endpoint_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let mut read_orgs = BTreeMap::new();
+    read_orgs.insert(
+        "acme".to_string(),
+        ReadWriteAdmin {
+            read: true,
+            write: false,
+            admin: false,
+        },
+    );
+    let (reader_tok, _, _) = state
+        .user_auth
+        .verifier
+        .issue(
+            "reader".into(),
+            std::time::Duration::from_secs(600),
+            vec!["warp".into()],
+            ServworksClaims {
+                admin: false,
+                warp: Some(WarpAccess {
+                    orgs: read_orgs,
+                    networks: BTreeMap::new(),
+                }),
+                ..Default::default()
+            },
+            Some(TokenAlg::Hs512),
+        )
+        .unwrap();
+
+    let mut other_orgs = BTreeMap::new();
+    other_orgs.insert(
+        "other-org".to_string(),
+        ReadWriteAdmin {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let (other_tok, _, _) = state
+        .user_auth
+        .verifier
+        .issue(
+            "outsider".into(),
+            std::time::Duration::from_secs(600),
+            vec!["warp".into()],
+            ServworksClaims {
+                admin: false,
+                warp: Some(WarpAccess {
+                    orgs: other_orgs,
+                    networks: BTreeMap::new(),
+                }),
+                ..Default::default()
+            },
+            Some(TokenAlg::Hs512),
+        )
+        .unwrap();
+
+    let mut net_write = BTreeMap::new();
+    net_write.insert(
+        "prod".to_string(),
+        ReadWriteAdmin {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let (writer_tok, _, _) = state
+        .user_auth
+        .verifier
+        .issue(
+            "writer".into(),
+            std::time::Duration::from_secs(600),
+            vec!["warp".into()],
+            ServworksClaims {
+                admin: false,
+                warp: Some(WarpAccess {
+                    orgs: BTreeMap::new(),
+                    networks: net_write,
+                }),
+                ..Default::default()
+            },
+            Some(TokenAlg::Hs512),
+        )
+        .unwrap();
+
+    // Reader with acme read can GET device labels -> 200
+    let get_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/device/labels?endpoint_id={endpoint_id}"))
+                .header("Authorization", format!("Bearer {reader_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_ok.status(), StatusCode::OK);
+
+    // Reader cannot PATCH device labels -> 403
+    let patch_forb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/v1/device/labels?endpoint_id={endpoint_id}"))
+                .header("Authorization", format!("Bearer {reader_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"tier":"gold"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_forb.status(), StatusCode::FORBIDDEN);
+
+    // Outsider with other-org permissions cannot GET device labels -> 403
+    let outsider_forb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/device/labels?endpoint_id={endpoint_id}"))
+                .header("Authorization", format!("Bearer {other_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outsider_forb.status(), StatusCode::FORBIDDEN);
+
+    // Network writer for "prod" can PATCH device labels -> 200
+    let patch_ok = app
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/v1/device/labels?endpoint_id={endpoint_id}"))
+                .header("Authorization", format!("Bearer {writer_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"tier":"gold"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_ok.status(), StatusCode::OK);
+
+    // Admin router enforces WarpAccess on /internal/v1/networks/{id}/validate
+    let val_ok = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/internal/v1/networks/{net_id}/validate"))
+                .header("Authorization", format!("Bearer {reader_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(val_ok.status(), StatusCode::OK);
+
+    let val_forb = admin_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/internal/v1/networks/{net_id}/validate"))
+                .header("Authorization", format!("Bearer {other_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(val_forb.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn s3_sigv4_recording_offload_and_roundtrip_against_mock_server() {
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
+
+    // Local mock S3 HTTP server recording SigV4 Authorization headers and object bytes
+    type MockS3Store = Arc<Mutex<HashMap<String, (Vec<u8>, String)>>>;
+    let store: MockS3Store = Arc::new(Mutex::new(HashMap::new()));
+    let store_put = store.clone();
+    let store_get = store.clone();
+
+    let mock_s3 = axum::Router::new().route(
+        "/{bucket}/{*key}",
+        axum::routing::put(
+            move |axum::extract::Path((bucket, key)): axum::extract::Path<(String, String)>,
+                  headers: axum::http::HeaderMap,
+                  body: axum::body::Bytes| {
+                let store = store_put.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    if !auth.starts_with("AWS4-HMAC-SHA256 Credential=test-ak/")
+                        || !headers.contains_key("x-amz-date")
+                        || !headers.contains_key("x-amz-content-sha256")
+                    {
+                        return StatusCode::FORBIDDEN;
+                    }
+                    store
+                        .lock()
+                        .unwrap()
+                        .insert(format!("{bucket}/{key}"), (body.to_vec(), auth));
+                    StatusCode::OK
+                }
+            },
+        )
+        .get(
+            move |axum::extract::Path((bucket, key)): axum::extract::Path<(String, String)>,
+                  headers: axum::http::HeaderMap| {
+                let store = store_get.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if !auth.starts_with("AWS4-HMAC-SHA256 Credential=test-ak/") {
+                        return (StatusCode::FORBIDDEN, Vec::new());
+                    }
+                    match store.lock().unwrap().get(&format!("{bucket}/{key}")) {
+                        Some((bytes, _)) => (StatusCode::OK, bytes.clone()),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            },
+        ),
+    );
+
+    let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let s3_task = tokio::spawn(async move {
+        let _ = axum::serve(s3_listener, mock_s3).await;
+    });
+
+    let s3_client = Arc::new(
+        S3Client::from_static(
+            &format!("http://{s3_addr}"),
+            "warp-bucket",
+            "prod-prefix",
+            "us-east-1",
+            true,
+            "test-ak",
+            "test-sk-secret-value",
+        )
+        .unwrap(),
+    );
+
+    let pool = test_pool().await;
+    let user_auth = Arc::new(UserAuthState::default());
+    let policy_key = SigningKey::from_bytes(&[7u8; 32]);
+    let service_auth =
+        warp::server::control::service_auth::ServiceAuth::new(&"a".repeat(64)).unwrap();
+    let audit = start_worker(
+        AuditConfig {
+            hmac_key: b"0123456789abcdef0123456789abcdef".to_vec(),
+            buffer_capacity: 16,
+            batch_size: 16,
+            flush_interval: std::time::Duration::from_secs(1),
+            webhook_url: None,
+            webhook_headers: Vec::new(),
+        },
+        Vec::new(),
+        Vec::new(),
+    );
+    let state = Arc::new(
+        AppState::new(
+            test_serve_args(),
+            pool,
+            policy_key,
+            service_auth,
+            user_auth,
+            audit,
+        )
+        .with_s3(Some(s3_client)),
+    );
+
+    let org_id = "org-s3";
+    let net_id = uuid::Uuid::new_v4();
+    let session_id = uuid::Uuid::new_v4();
+    let dst_key = SigningKey::from_bytes(&[44u8; 32]);
+    let dst_id = hex::encode(dst_key.verifying_key().to_bytes());
+
+    sqlx::query("INSERT INTO organization (id, name, slug) VALUES ($1, 'S3Org', 's3org')")
+        .bind(org_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO networks (id, organization_id, name, cidr, mtu) \
+         VALUES ($1, $2, 'default', '10.7.0.0/24', 1280)",
+    )
+    .bind(net_id.to_string())
+    .bind(org_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (endpoint_id, organization_id, name, tenant_ipv6) \
+         VALUES ($1, $2, 'dst-host', 'fd00::2')",
+    )
+    .bind(&dst_id)
+    .bind(org_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_memberships (network_id, endpoint_id, assigned_ip, status) \
+         VALUES ($1, $2, '10.7.0.3', 'active')",
+    )
+    .bind(net_id.to_string())
+    .bind(&dst_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ssh_sessions (id, organization_id, network_id, src_endpoint_id, dst_endpoint_id, target_user, status) \
+         VALUES ($1, $2, $3, $4, $4, 'root', 'ended')",
+    )
+    .bind(session_id.to_string())
+    .bind(org_id)
+    .bind(net_id.to_string())
+    .bind(&dst_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let app = public_router(state.clone());
+    let cast_text = "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"hello s3\\r\\n\"]\n";
+    let sha = hex::encode(Sha256::digest(cast_text.as_bytes()));
+    let upload_body = serde_json::json!({
+        "sessionId": session_id.to_string(),
+        "castText": cast_text,
+        "contentSha256": sha,
+    })
+    .to_string();
+
+    let ts = Timestamp::now().as_second();
+    let upload_sig = warp::server::common::signing::sign(
+        &dst_key,
+        "POST",
+        "/v1/ssh-recordings",
+        ts,
+        upload_body.as_bytes(),
+    );
+    let upload_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ssh-recordings")
+                .header(warp::server::common::HDR_ENDPOINT_ID, &dst_id)
+                .header(warp::server::common::HDR_TIMESTAMP, ts.to_string())
+                .header(warp::server::common::HDR_SIGNATURE, upload_sig)
+                .header("content-type", "application/json")
+                .body(Body::from(upload_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let up_json = read_json(upload_resp).await;
+    let s3_key = up_json["s3Key"].as_str().expect("s3Key returned");
+    assert!(s3_key.starts_with("prod-prefix/ssh-recordings/org-s3/"));
+
+    // Verify SQLite does NOT store inline cast_text when S3 offload is active
+    let (db_cast, db_s3_key): (String, Option<String>) =
+        sqlx::query_as("SELECT cast_text, s3_key FROM ssh_recordings WHERE session_id = $1")
+            .bind(session_id.to_string())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(db_cast.is_empty());
+    assert_eq!(db_s3_key.as_deref(), Some(s3_key));
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .contains_key(&format!("warp-bucket/{s3_key}"))
+    );
+
+    // Fetch recording back via GET /v1/ssh-recordings/{session_id}/cast -> served from S3
+    let cast_path = format!("/v1/ssh-recordings/{session_id}/cast");
+    let get_sig = warp::server::common::signing::sign(&dst_key, "GET", &cast_path, ts, &[]);
+    let get_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&cast_path)
+                .header(warp::server::common::HDR_ENDPOINT_ID, &dst_id)
+                .header(warp::server::common::HDR_TIMESTAMP, ts.to_string())
+                .header(warp::server::common::HDR_SIGNATURE, get_sig)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let cast_json = read_json(get_resp).await;
+    assert_eq!(cast_json["castText"], cast_text);
+    assert_eq!(cast_json["contentSha256"], sha);
+
+    s3_task.abort();
+}
+
+#[tokio::test]
+async fn edge_forward_auth_strips_untrusted_headers_injects_approved_and_propagates_401_302() {
+    use http_body_util::{BodyExt, Full};
+
+    // Mock generic external forward_auth server
+    let auth_app = axum::Router::new().route(
+        "/verify",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            // Untrusted spoofed headers must never reach auth server
+            assert!(!headers.contains_key("x-forwarded-preferred-username"));
+            assert!(!headers.contains_key("x-forwarded-user"));
+            assert!(!headers.contains_key("x-forwarded-groups"));
+            assert!(!headers.contains_key("x-proxy-secret"));
+            assert_eq!(
+                headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok()),
+                Some("https")
+            );
+            assert_eq!(
+                headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok()),
+                Some("app.example.com")
+            );
+            assert_eq!(
+                headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+                Some("203.0.113.10")
+            );
+
+            let cookie = headers
+                .get("cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if cookie == "session=valid-alice" {
+                (
+                    StatusCode::OK,
+                    [
+                        ("x-forwarded-preferred-username", "alice"),
+                        ("x-forwarded-groups", "devs,ops"),
+                        ("x-unapproved-header", "must-not-copy"),
+                    ],
+                    "ok",
+                )
+                    .into_response()
+            } else if cookie == "session=redirect-me" {
+                (
+                    StatusCode::FOUND,
+                    [("location", "https://login.example.com/start?rd=/secret")],
+                    "",
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [("www-authenticate", "Bearer realm=\"test\"")],
+                    "login required",
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_addr = auth_listener.local_addr().unwrap();
+    let auth_task = tokio::spawn(async move {
+        let _ = axum::serve(auth_listener, auth_app).await;
+    });
+
+    // Mock upstream backend echoing received headers
+    let upstream_app = axum::Router::new().route(
+        "/secret",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            let map: HashMap<String, String> = headers
+                .iter()
+                .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
+                .collect();
+            axum::Json(map)
+        }),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_task = tokio::spawn(async move {
+        let _ = axum::serve(up_listener, upstream_app).await;
+    });
+
+    let fa = Arc::new(
+        LoadedForwardAuth::from_parts(
+            format!("http://{auth_addr}/verify"),
+            &[
+                "X-Forwarded-Preferred-Username".into(),
+                "X-Forwarded-Groups".into(),
+            ],
+            Some(zeroize::Zeroizing::new("edge-shared-secret-xyz".into())),
+            None,
+        )
+        .unwrap(),
+    );
+    let proxy_auth = EdgeProxyAuth {
+        forward_auth: Some(fa),
+        token_verifier: None,
+        jwks_url: None,
+    };
+    let client_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+
+    // 1. Valid cookie -> strips spoofed client headers, injects approved headers + shared secret, proxies to upstream
+    let mut req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/secret")
+        .header("cookie", "session=valid-alice")
+        .header("x-forwarded-preferred-username", "spoofed-root")
+        .header("x-forwarded-user", "spoofed-root")
+        .header("x-forwarded-groups", "servworks_admins")
+        .header("x-proxy-secret", "spoofed-secret")
+        .body(Full::new(bytes::Bytes::new()))
+        .unwrap();
+
+    evaluate_proxy_auth(
+        &proxy_auth,
+        req.headers_mut(),
+        client_ip,
+        "app.example.com",
+        "GET",
+        "/secret",
+    )
+    .await
+    .expect("forward_auth 2xx allowed");
+
+    let tcp = tokio::net::TcpStream::connect(up_addr).await.unwrap();
+    let up_resp = forward_http_request_over_io(tcp, req, "app.example.com")
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let body_bytes = up_resp.into_body().collect().await.unwrap().to_bytes();
+    let echoed: HashMap<String, String> = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(
+        echoed
+            .get("x-forwarded-preferred-username")
+            .map(String::as_str),
+        Some("alice")
+    );
+    assert_eq!(
+        echoed.get("x-forwarded-groups").map(String::as_str),
+        Some("devs,ops")
+    );
+    assert_eq!(
+        echoed.get("x-proxy-secret").map(String::as_str),
+        Some("edge-shared-secret-xyz")
+    );
+    assert!(!echoed.contains_key("x-forwarded-user"));
+    assert!(!echoed.contains_key("x-unapproved-header"));
+
+    // 2. Unauthenticated -> 401 propagated verbatim
+    let mut unauth_headers = axum::http::HeaderMap::new();
+    let err_401 = evaluate_proxy_auth(
+        &proxy_auth,
+        &mut unauth_headers,
+        client_ip,
+        "app.example.com",
+        "GET",
+        "/secret",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_401.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        err_401
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer realm=\"test\"")
+    );
+
+    // 3. Redirect from auth server -> 302 propagated verbatim with Location header
+    let mut redir_headers = axum::http::HeaderMap::new();
+    redir_headers.insert(
+        "cookie",
+        axum::http::HeaderValue::from_static("session=redirect-me"),
+    );
+    let err_302 = evaluate_proxy_auth(
+        &proxy_auth,
+        &mut redir_headers,
+        client_ip,
+        "app.example.com",
+        "GET",
+        "/secret",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_302.status(), StatusCode::FOUND);
+    assert_eq!(
+        err_302
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://login.example.com/start?rd=/secret")
+    );
+
+    auth_task.abort();
+    up_task.abort();
+}
+
+#[test]
+fn config_deny_unknown_fields_and_s3_and_tls_parsing() {
+    // Unknown field is rejected
+    assert!(
+        ServerFileConfig::parse_toml(
+            r#"
+unknown-field = "boom"
+"#
+        )
+        .is_err()
+    );
+
+    // Valid [tls], [auth.token] with jwks-url + revocations-url, and generic [storage.s3] parse cleanly
+    let cfg = ServerFileConfig::parse_toml(
+        r#"
+[tls]
+cert-file = "/run/credentials/warp.service/tls.crt"
+key-file = "/run/credentials/warp.service/tls.key"
+
+[auth.token]
+jwks-url = "https://auth.example.com/.well-known/servworks-pq-jwks.json"
+revocations-url = "https://auth.example.com/api/v1/revocations"
+revocation-webhook-secret-file = "/run/credentials/warp.service/rev-secret"
+audience = "warp"
+
+[storage.s3]
+endpoint = "https://s3.example.com"
+bucket = "warp-archive"
+prefix = "cluster-a"
+region = "us-east-1"
+force_path_style = true
+credentials_url = "https://s3.example.com/api/v1/auth/s3-credentials"
+token_file = "/run/credentials/warp.service/s3-token"
+"#,
+    )
+    .unwrap();
+    assert!(cfg.tls.is_some());
+    assert!(cfg.storage.s3.is_some());
+    assert_eq!(
+        cfg.auth.token.as_ref().and_then(|t| t.jwks_url.as_deref()),
+        Some("https://auth.example.com/.well-known/servworks-pq-jwks.json")
     );
 }

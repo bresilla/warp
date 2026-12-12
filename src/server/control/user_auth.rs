@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, HeaderValue, LOCATION, REFERRER_POLICY};
 use axum::http::request::Parts;
@@ -13,16 +14,21 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_NO_PAD};
 use dashmap::DashMap;
 use jiff::Timestamp;
-use oath::config::LoadedProxyAuth;
+use oath::config::{LoadedProxyAuth, load_secret_file, resolve_credential_path};
 use oath::flows::{
     AuthFlows, FLOW_TTL, MAX_SSH_KEY_RAW_LEN, MAX_SSH_SIG_RAW_LEN, parse_and_validate_ssh_pubkey,
     ssh_login_namespace, validate_login_state, validate_loopback_callback, verify_ssh_signature,
 };
 use oath::proxy::{ProxyAuthError, extract_proxy_identity, parse_bearer_header};
+use oath::token::{
+    REVOCATION_SIGNATURE_HEADER, RevocationWebhookPayload, verify_revocation_webhook,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub use oath::token::{TokenExchangeResponse as MintedTokenResponse, WhoamiResponse};
 
@@ -65,6 +71,162 @@ impl UserIdentity {
     pub fn network_perms(&self, network: &str) -> ReadWriteAdmin {
         self.permissions.network_perms(self.admin, network)
     }
+
+    pub fn allows_warp_access(
+        &self,
+        org_candidates: &[&str],
+        network_candidates: &[&str],
+        write: bool,
+        require_admin: bool,
+    ) -> bool {
+        if self.admin {
+            return true;
+        }
+        let check = |p: ReadWriteAdmin| {
+            if require_admin {
+                p.admin
+            } else if write {
+                p.write || p.admin
+            } else {
+                p.read || p.write || p.admin
+            }
+        };
+        org_candidates.iter().any(|o| check(self.org_perms(o)))
+            || network_candidates
+                .iter()
+                .any(|n| check(self.network_perms(n)))
+    }
+}
+
+pub fn require_warp_access(
+    id: &UserIdentity,
+    org_candidates: &[&str],
+    network_candidates: &[&str],
+    write: bool,
+    require_admin: bool,
+) -> Result<(), (StatusCode, String)> {
+    if id.allows_warp_access(org_candidates, network_candidates, write, require_admin) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "insufficient WarpAccess permissions".to_string(),
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceScope {
+    pub endpoint_id: String,
+    pub organization_id: String,
+    pub org_slug: Option<String>,
+    pub network_ids: Vec<String>,
+    pub network_names: Vec<String>,
+}
+
+impl DeviceScope {
+    pub fn org_candidates(&self) -> Vec<&str> {
+        let mut out = vec![self.organization_id.as_str()];
+        if let Some(ref slug) = self.org_slug
+            && !slug.is_empty()
+            && slug != &self.organization_id
+        {
+            out.push(slug.as_str());
+        }
+        out
+    }
+
+    pub fn network_candidates(&self) -> Vec<&str> {
+        self.network_ids
+            .iter()
+            .chain(self.network_names.iter())
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+pub async fn resolve_device_scope(
+    pool: &SqlitePool,
+    endpoint_id: &str,
+) -> Result<Option<DeviceScope>, (StatusCode, String)> {
+    let dev: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT d.organization_id, o.slug \
+         FROM devices d \
+         LEFT JOIN organization o ON o.id = d.organization_id \
+         WHERE d.endpoint_id = $1",
+    )
+    .bind(endpoint_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(?e, "resolve_device_scope device lookup failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error".to_string(),
+        )
+    })?;
+    let Some((organization_id, org_slug)) = dev else {
+        return Ok(None);
+    };
+    let nets: Vec<(String, String)> = sqlx::query_as(
+        "SELECT n.id, n.name \
+         FROM network_memberships nm \
+         JOIN networks n ON n.id = nm.network_id \
+         WHERE nm.endpoint_id = $1 AND nm.status = 'active'",
+    )
+    .bind(endpoint_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(?e, "resolve_device_scope network lookup failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error".to_string(),
+        )
+    })?;
+    let mut network_ids = Vec::with_capacity(nets.len());
+    let mut network_names = Vec::with_capacity(nets.len());
+    for (id, name) in nets {
+        network_ids.push(id);
+        network_names.push(name);
+    }
+    Ok(Some(DeviceScope {
+        endpoint_id: endpoint_id.to_string(),
+        organization_id,
+        org_slug,
+        network_ids,
+        network_names,
+    }))
+}
+
+pub async fn resolve_org_candidates(pool: &SqlitePool, org_id: &str) -> Vec<String> {
+    let mut out = vec![org_id.to_string()];
+    if let Ok(Some((slug,))) =
+        sqlx::query_as::<_, (String,)>("SELECT slug FROM organization WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
+        && !slug.is_empty()
+        && slug != org_id
+    {
+        out.push(slug);
+    }
+    out
+}
+
+pub async fn resolve_network_candidates(pool: &SqlitePool, network_id: &str) -> Vec<String> {
+    let mut out = vec![network_id.to_string()];
+    if let Ok(Some((name,))) =
+        sqlx::query_as::<_, (String,)>("SELECT name FROM networks WHERE id = $1")
+            .bind(network_id)
+            .fetch_optional(pool)
+            .await
+        && !name.is_empty()
+        && name != network_id
+    {
+        out.push(name);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -78,6 +240,10 @@ pub struct UserAuthState {
     pub verifier: TokenVerifier,
     pub require_registered_jti: bool,
     pub proxy: Option<LoadedProxyAuth>,
+    pub jwks_url: Option<String>,
+    pub jwks_refresh_secs: u64,
+    pub revocations_url: Option<String>,
+    pub revocation_webhook_secret: Option<Zeroizing<String>>,
     flows: AuthFlows<CliWebScope>,
     ssh_challenge_ips: DashMap<String, (IpAddr, Instant)>,
 }
@@ -96,6 +262,10 @@ impl Default for UserAuthState {
             .expect("empty token verifier"),
             require_registered_jti: false,
             proxy: None,
+            jwks_url: None,
+            jwks_refresh_secs: 300,
+            revocations_url: None,
+            revocation_webhook_secret: None,
             flows: AuthFlows::new(),
             ssh_challenge_ips: DashMap::new(),
         }
@@ -111,25 +281,52 @@ impl UserAuthState {
         let mut issuer = None;
         let mut audience = Some(SERVICE_NAME.to_string());
         let mut require_registered_jti = false;
+        let mut jwks_url = None;
+        let mut jwks_refresh_secs = 300;
+        let mut revocations_url = None;
+        let mut revocation_webhook_secret = None;
 
         if let Some(tok) = &cfg.token {
             tok.validate()?;
             if let Some(path) = &tok.hs512_secret_file {
-                hs512 = Some(load_hmac_key_file(path, HS512_MIN_KEY_LEN)?);
+                hs512 = Some(load_hmac_key_file(
+                    &resolve_credential_path(path),
+                    HS512_MIN_KEY_LEN,
+                )?);
             }
             if let Some(path) = &tok.mldsa65_secret_file {
-                mldsa65_sk = Some(load_mldsa65_secret_file(path)?);
+                mldsa65_sk = Some(load_mldsa65_secret_file(&resolve_credential_path(path))?);
             }
             if let Some(path) = &tok.mldsa65_pubkey_file {
-                mldsa65_pk = Some(load_mldsa65_pubkey_file(path)?);
+                mldsa65_pk = Some(load_mldsa65_pubkey_file(&resolve_credential_path(path))?);
             }
             if let Some(path) = &tok.hs256_secret_file {
-                hs256 = Some(load_hmac_key_file(path, HS256_MIN_KEY_LEN)?);
+                hs256 = Some(load_hmac_key_file(
+                    &resolve_credential_path(path),
+                    HS256_MIN_KEY_LEN,
+                )?);
+            }
+            if let Some(path) = &tok.revocation_webhook_secret_file {
+                revocation_webhook_secret =
+                    Some(load_secret_file(path, "revocation-webhook-secret-file")?);
             }
             issuer = tok.issuer.clone().filter(|s| !s.trim().is_empty());
             if let Some(aud) = &tok.audience {
                 audience = Some(aud.trim().to_string());
             }
+            jwks_url = tok
+                .jwks_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            jwks_refresh_secs = tok.jwks_refresh_secs;
+            revocations_url = tok
+                .revocations_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             require_registered_jti = tok.require_registered_jti;
         }
 
@@ -148,6 +345,10 @@ impl UserAuthState {
             verifier,
             require_registered_jti,
             proxy,
+            jwks_url,
+            jwks_refresh_secs,
+            revocations_url,
+            revocation_webhook_secret,
             flows: AuthFlows::new(),
             ssh_challenge_ips: DashMap::new(),
         })
@@ -387,6 +588,89 @@ fn json_err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({ "error": msg.into() }))).into_response()
 }
 
+pub async fn upsert_revocation_tombstone(
+    pool: &SqlitePool,
+    jti: &str,
+    subject: Option<&str>,
+    expires_at: Option<i64>,
+) -> Result<()> {
+    let sub = subject
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("unknown");
+    let exp = expires_at.unwrap_or(0);
+    let now = unix_now() as i64;
+    sqlx::query(
+        "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at) \
+         VALUES ($1, 'revoked-tombstone', $2, $3, 1, $4) \
+         ON CONFLICT(jti) DO UPDATE SET revoked = 1",
+    )
+    .bind(jti)
+    .bind(sub)
+    .bind(exp)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn revocation_webhook_handler(
+    State(state): State<SharedState>,
+    PeerIp(peer_ip): PeerIp,
+    transport: PeerTransport,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(sig) = headers
+        .get(REVOCATION_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !state
+            .user_auth
+            .revocation_webhook_secret
+            .as_ref()
+            .is_some_and(|secret| verify_revocation_webhook(secret.as_bytes(), &body, sig))
+        {
+            return json_err(StatusCode::UNAUTHORIZED, "invalid revocation signature");
+        }
+    } else {
+        match require_user_with_transport(&state, &headers, peer_ip, transport).await {
+            Ok(id) if id.admin => {}
+            Ok(_) => {
+                return json_err(StatusCode::FORBIDDEN, "admin privileges required");
+            }
+            Err((code, msg)) => return json_err(code, msg),
+        }
+    }
+
+    let payload: RevocationWebhookPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid revocation payload"),
+    };
+    let jti = payload.jti.trim();
+    if jti.is_empty() || jti.len() > 256 {
+        return json_err(StatusCode::BAD_REQUEST, "invalid jti");
+    }
+
+    if payload.revoked
+        && let Err(e) = upsert_revocation_tombstone(
+            &state.pool,
+            jti,
+            payload.subject.as_deref(),
+            payload.expires_at,
+        )
+        .await
+    {
+        tracing::error!(?e, jti, "failed to record revocation tombstone");
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({ "revoked": payload.revoked, "jti": jti })),
+    )
+        .into_response()
+}
+
 pub async fn whoami_handler(
     State(state): State<SharedState>,
     PeerIp(peer_ip): PeerIp,
@@ -570,6 +854,11 @@ pub struct SshKeySummary {
     pub fingerprint: String,
     pub admin: bool,
     pub created_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SshKeyListResponse {
+    pub ssh_keys: Vec<SshKeySummary>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -818,8 +1107,8 @@ pub async fn list_ssh_keys_handler(
 
     match rows {
         Ok(list) => {
-            let summaries: Vec<SshKeySummary> = list.into_iter().map(Into::into).collect();
-            (StatusCode::OK, Json(summaries)).into_response()
+            let ssh_keys: Vec<SshKeySummary> = list.into_iter().map(Into::into).collect();
+            (StatusCode::OK, Json(SshKeyListResponse { ssh_keys })).into_response()
         }
         Err(e) => {
             tracing::error!(?e, "failed to list user SSH keys");
@@ -868,7 +1157,7 @@ pub async fn delete_ssh_key_handler(
         tracing::error!(?e, "failed to delete user SSH key");
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
     }
-    (StatusCode::OK, Json(json!({ "deleted": id }))).into_response()
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]

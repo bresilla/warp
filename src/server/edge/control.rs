@@ -198,7 +198,7 @@ impl ControlClient {
         Ok(parsed)
     }
 
-    pub async fn heartbeat(
+    pub(crate) async fn heartbeat(
         &self,
         endpoint_id: &str,
         active_tunnels: u32,
@@ -322,7 +322,7 @@ pub fn spawn_heartbeat_loop(
     registry: crate::server::edge::registry::TunnelRegistry,
     auth: AuthStore,
     tcp_mgr: TcpMappingManager,
-    cert_valid_until: Option<String>,
+    cert_valid_until: Arc<parking_lot::RwLock<Option<String>>>,
     metrics: EdgeMetrics,
 ) {
     let client = Arc::new(client);
@@ -339,8 +339,9 @@ pub fn spawn_heartbeat_loop(
                 tracing::debug!(?e, "edge usage flush failed");
             }
 
+            let valid_until = cert_valid_until.read().clone();
             match client
-                .heartbeat(&endpoint_id, n, cert_valid_until.as_deref())
+                .heartbeat(&endpoint_id, n, valid_until.as_deref())
                 .await
             {
                 Ok(resp) => {

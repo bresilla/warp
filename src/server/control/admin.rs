@@ -1,9 +1,10 @@
+use std::net::SocketAddr;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use axum::extract::{Path, State};
-use axum::http::{Request, StatusCode};
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -12,6 +13,10 @@ use uuid::Uuid;
 
 use crate::server::control::service_auth::ServiceAuthError;
 use crate::server::control::state::AppState;
+use crate::server::control::user_auth::{
+    UserIdentity, authenticate_user, require_warp_access, resolve_device_scope,
+    resolve_network_candidates, resolve_org_candidates,
+};
 
 /// Thin admin API state: shared `AppState` plus build version for health.
 #[derive(Clone)]
@@ -138,8 +143,14 @@ async fn health_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    if let Err(resp) = verify_service(&state, req).await {
-        return *resp;
+    match verify_service_or_user(&state, req).await {
+        Ok(Some(user)) => {
+            if let Err((c, m)) = require_warp_access(&user, &["*"], &[], false, false) {
+                return (c, m).into_response();
+            }
+        }
+        Ok(None) => {}
+        Err(resp) => return *resp,
     }
 
     Json(HealthResponse {
@@ -155,8 +166,14 @@ async fn ready_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    if let Err(resp) = verify_service(&state, req).await {
-        return *resp;
+    match verify_service_or_user(&state, req).await {
+        Ok(Some(user)) => {
+            if let Err((c, m)) = require_warp_access(&user, &["*"], &[], false, false) {
+                return (c, m).into_response();
+            }
+        }
+        Ok(None) => {}
+        Err(resp) => return *resp,
     }
 
     let db_ok = sqlx::query("SELECT 1").execute(&state.pool).await.is_ok();
@@ -174,9 +191,10 @@ async fn validate_network_handler(
     Path(network_id): Path<Uuid>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    if let Err(resp) = verify_service(&state, req).await {
-        return *resp;
-    }
+    let user = match verify_service_or_user(&state, req).await {
+        Ok(u) => u,
+        Err(resp) => return *resp,
+    };
 
     let network_id_str = network_id.to_string();
     let row: Option<(String, i64)> =
@@ -195,6 +213,16 @@ async fn validate_network_handler(
     let Some((organization_id, version)) = row else {
         return (StatusCode::NOT_FOUND, "network not found").into_response();
     };
+
+    if let Some(ref user) = user {
+        let orgs = resolve_org_candidates(&state.pool, &organization_id).await;
+        let nets = resolve_network_candidates(&state.pool, &network_id_str).await;
+        let org_refs: Vec<&str> = orgs.iter().map(String::as_str).collect();
+        let net_refs: Vec<&str> = nets.iter().map(String::as_str).collect();
+        if let Err((c, m)) = require_warp_access(user, &org_refs, &net_refs, false, false) {
+            return (c, m).into_response();
+        }
+    }
 
     let device_count: (i64,) =
         match sqlx::query_as("SELECT COUNT(*) FROM network_memberships WHERE network_id = $1")
@@ -225,27 +253,19 @@ async fn register_device_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let method = req.method().to_string();
-    let path = request_path_and_query(&req);
-    let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-
-    if let Err(resp) = state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
-        .await
-        .map_err(|e: ServiceAuthError| e.into_response())
-    {
-        return resp;
-    }
-
-    let parsed: RegisterDeviceRequest = match serde_json::from_slice(&body) {
+    let (parsed, state, user) = match parse_admin_json::<RegisterDeviceRequest>(state, req).await {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(r) => return *r,
     };
+    if let Some(ref user) = user {
+        let orgs = resolve_org_candidates(&state.pool, &parsed.organization_id).await;
+        let nets = resolve_network_candidates(&state.pool, &parsed.network_id.to_string()).await;
+        let org_refs: Vec<&str> = orgs.iter().map(String::as_str).collect();
+        let net_refs: Vec<&str> = nets.iter().map(String::as_str).collect();
+        if let Err((c, m)) = require_warp_access(user, &org_refs, &net_refs, true, false) {
+            return (c, m).into_response();
+        }
+    }
     let expires_in = match crate::server::control::device_handlers::resolve_expires_in_input(
         parsed.expires_in.as_deref(),
     ) {
@@ -307,25 +327,15 @@ async fn open_tunnel_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let method = req.method().to_string();
-    let path = request_path_and_query(&req);
-    let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    if let Err(resp) = state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
-        .await
-        .map_err(|e: ServiceAuthError| e.into_response())
-    {
-        return resp;
-    }
-    let parsed: OpenTunnelPush = match serde_json::from_slice(&body) {
+    let (parsed, state, user) = match parse_admin_json::<OpenTunnelPush>(state, req).await {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     state
         .ws_hub
         .push_to(
@@ -350,25 +360,15 @@ async fn stop_tunnel_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let method = req.method().to_string();
-    let path = request_path_and_query(&req);
-    let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    if let Err(resp) = state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
-        .await
-        .map_err(|e: ServiceAuthError| e.into_response())
-    {
-        return resp;
-    }
-    let parsed: StopTunnelPush = match serde_json::from_slice(&body) {
+    let (parsed, state, user) = match parse_admin_json::<StopTunnelPush>(state, req).await {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     state
         .ws_hub
         .push_to(
@@ -414,25 +414,15 @@ async fn start_serve_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let method = req.method().to_string();
-    let path = request_path_and_query(&req);
-    let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    if let Err(resp) = state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
-        .await
-        .map_err(|e: ServiceAuthError| e.into_response())
-    {
-        return resp;
-    }
-    let parsed: StartServePush = match serde_json::from_slice(&body) {
+    let (parsed, state, user) = match parse_admin_json::<StartServePush>(state, req).await {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     state
         .ws_hub
         .push_to(
@@ -458,25 +448,15 @@ async fn stop_serve_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let method = req.method().to_string();
-    let path = request_path_and_query(&req);
-    let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    if let Err(resp) = state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
-        .await
-        .map_err(|e: ServiceAuthError| e.into_response())
-    {
-        return resp;
-    }
-    let parsed: StopServePush = match serde_json::from_slice(&body) {
+    let (parsed, state, user) = match parse_admin_json::<StopServePush>(state, req).await {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     let delivered = state
         .ws_hub
         .push_to(
@@ -503,25 +483,15 @@ async fn kill_ssh_session_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let method = req.method().to_string();
-    let path = request_path_and_query(&req);
-    let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    if let Err(resp) = state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
-        .await
-        .map_err(|e: ServiceAuthError| e.into_response())
-    {
-        return resp;
-    }
-    let parsed: KillSshSessionPush = match serde_json::from_slice(&body) {
+    let (parsed, state, user) = match parse_admin_json::<KillSshSessionPush>(state, req).await {
         Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
+        Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     state
         .ws_hub
         .push_to(
@@ -548,10 +518,15 @@ async fn send_file_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let (parsed, state) = match parse_admin_json::<SendFilePush>(state, req).await {
+    let (parsed, state, user) = match parse_admin_json::<SendFilePush>(state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     state
         .ws_hub
         .push_to(
@@ -579,10 +554,15 @@ async fn accept_transfer_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let (parsed, state) = match parse_admin_json::<TransferIdPush>(state, req).await {
+    let (parsed, state, user) = match parse_admin_json::<TransferIdPush>(state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     state
         .ws_hub
         .push_to(
@@ -599,10 +579,15 @@ async fn reject_transfer_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let (parsed, state) = match parse_admin_json::<TransferIdPush>(state, req).await {
+    let (parsed, state, user) = match parse_admin_json::<TransferIdPush>(state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     state
         .ws_hub
         .push_to(
@@ -630,10 +615,15 @@ async fn set_send_consent_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let (parsed, state) = match parse_admin_json::<SetSendConsentPush>(state, req).await {
+    let (parsed, state, user) = match parse_admin_json::<SetSendConsentPush>(state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     state
         .ws_hub
         .push_to(
@@ -651,21 +641,21 @@ async fn set_send_consent_handler(
 async fn parse_admin_json<T: serde::de::DeserializeOwned>(
     state: Arc<AdminState>,
     req: Request<axum::body::Body>,
-) -> Result<(T, Arc<AdminState>), Box<Response>> {
+) -> Result<(T, Arc<AdminState>, Option<UserIdentity>), Box<Response>> {
     let method = req.method().to_string();
     let path = request_path_and_query(&req);
     let headers = req.headers().clone();
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical());
     let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
         .map_err(|_| Box::new(StatusCode::BAD_REQUEST.into_response()))?;
-    state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
-        .await
-        .map_err(|e: ServiceAuthError| Box::new(e.into_response()))?;
+    let user = verify_admin_credentials(&state, &method, &path, &headers, &body, peer_ip).await?;
     let parsed: T = serde_json::from_slice(&body)
         .map_err(|_| Box::new((StatusCode::BAD_REQUEST, "invalid json").into_response()))?;
-    Ok((parsed, state))
+    Ok((parsed, state, user))
 }
 
 #[derive(serde::Deserialize)]
@@ -677,10 +667,15 @@ async fn posture_recheck_handler(
     State(state): State<Arc<AdminState>>,
     req: Request<axum::body::Body>,
 ) -> Response {
-    let (parsed, state) = match parse_admin_json::<PostureRecheckPush>(state, req).await {
+    let (parsed, state, user) = match parse_admin_json::<PostureRecheckPush>(state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &parsed.endpoint_id, true).await
+    {
+        return *resp;
+    }
     crate::server::control::posture::request_posture_recheck(&state.ws_hub, &parsed.endpoint_id)
         .await;
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
@@ -700,11 +695,17 @@ async fn posture_attributes_handler(
             })
         })
         .unwrap_or_default();
-    if let Err(resp) = verify_service(&state, req).await {
-        return *resp;
-    }
+    let user = match verify_service_or_user(&state, req).await {
+        Ok(u) => u,
+        Err(resp) => return *resp,
+    };
     if endpoint_id.is_empty() {
         return (StatusCode::BAD_REQUEST, "endpoint_id query param required").into_response();
+    }
+    if let Err(resp) =
+        enforce_user_endpoint_access(&state, user.as_ref(), &endpoint_id, false).await
+    {
+        return *resp;
     }
     match crate::server::control::posture::load_device_attributes(&state.pool, &endpoint_id).await {
         Ok(attrs) => {
@@ -725,18 +726,24 @@ async fn audit_ingest_handler(
     let method = req.method().to_string();
     let path = request_path_and_query(&req);
     let headers = req.headers().clone();
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical());
     let body = match axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    if let Err(resp) = state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
-        .await
-        .map_err(|e: ServiceAuthError| e.into_response())
+    let user =
+        match verify_admin_credentials(&state, &method, &path, &headers, &body, peer_ip).await {
+            Ok(u) => u,
+            Err(resp) => return *resp,
+        };
+    if let Some(ref u) = user
+        && !u.admin
     {
-        return resp;
+        return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
     }
 
     let parsed: crate::server::audit::AuditIngestRequest = match serde_json::from_slice(&body) {
@@ -765,20 +772,75 @@ fn request_path_and_query(req: &Request<axum::body::Body>) -> String {
         .to_string()
 }
 
-async fn verify_service(
+async fn verify_admin_credentials(
+    state: &AdminState,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: &bytes::Bytes,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Result<Option<UserIdentity>, Box<Response>> {
+    if headers.contains_key("x-service-signature") {
+        state
+            .service_auth
+            .verify(method, path, headers, body)
+            .await
+            .map_err(|e: ServiceAuthError| Box::new(e.into_response()))?;
+        return Ok(None);
+    }
+    match authenticate_user(&state.app, headers, peer_ip, false).await {
+        Ok(Some(user)) => Ok(Some(user)),
+        Ok(None) => {
+            state
+                .service_auth
+                .verify(method, path, headers, body)
+                .await
+                .map_err(|e: ServiceAuthError| Box::new(e.into_response()))?;
+            Ok(None)
+        }
+        Err((c, m)) => Err(Box::new((c, m).into_response())),
+    }
+}
+
+async fn verify_service_or_user(
     state: &AdminState,
     req: Request<axum::body::Body>,
-) -> Result<(), Box<Response>> {
+) -> Result<Option<UserIdentity>, Box<Response>> {
     let method = req.method().to_string();
     let path = request_path_and_query(&req);
     let headers = req.headers().clone();
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical());
     let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
         .map_err(|_| Box::new(StatusCode::BAD_REQUEST.into_response()))?;
+    verify_admin_credentials(state, &method, &path, &headers, &body, peer_ip).await
+}
 
-    state
-        .service_auth
-        .verify(&method, &path, &headers, &body)
+async fn enforce_user_endpoint_access(
+    state: &AdminState,
+    user: Option<&UserIdentity>,
+    endpoint_id: &str,
+    write: bool,
+) -> Result<(), Box<Response>> {
+    let Some(user) = user else {
+        return Ok(());
+    };
+    if user.admin {
+        return Ok(());
+    }
+    let scope = resolve_device_scope(&state.pool, endpoint_id)
         .await
-        .map_err(|e: ServiceAuthError| Box::new(e.into_response()))
+        .map_err(|(c, m)| Box::new((c, m).into_response()))?;
+    let Some(scope) = scope else {
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, "insufficient WarpAccess permissions").into_response(),
+        ));
+    };
+    let orgs = scope.org_candidates();
+    let nets = scope.network_candidates();
+    require_warp_access(user, &orgs, &nets, write, false)
+        .map_err(|(c, m)| Box::new((c, m).into_response()))
 }

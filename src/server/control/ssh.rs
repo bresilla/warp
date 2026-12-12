@@ -1,8 +1,10 @@
 //! Agent-facing SSH session recording upload + list endpoints.
 
+use std::net::SocketAddr;
+
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -10,8 +12,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::server::common::HDR_ENDPOINT_ID;
 use crate::server::control::auth::{AuthError, authenticate, authenticate_with_limit};
 use crate::server::control::state::SharedState;
+use crate::server::control::user_auth::{authenticate_user, require_warp_access};
 
 fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
@@ -102,11 +106,26 @@ pub async fn upload_ssh_recording_handler(
 
     let byte_size = body.cast_text.len() as i32;
     let new_id = Uuid::new_v4().to_string();
+
+    let (stored_cast_text, stored_s3_key): (&str, Option<String>) = if let Some(ref s3) = state.s3 {
+        let rel = format!("ssh-recordings/{org_id}/{session_id_str}.cast");
+        let key = s3.object_key(&rel);
+        if let Err(e) = s3
+            .put_object(&key, body.cast_text.as_bytes(), "application/x-asciicast")
+            .await
+        {
+            return internal_err("upload_ssh_recording_s3_put", e);
+        }
+        ("", Some(key))
+    } else {
+        (body.cast_text.as_str(), None)
+    };
+
     let inserted_id: Option<String> = match sqlx::query_scalar(
         "INSERT INTO ssh_recordings \
            (id, session_id, organization_id, network_id, recorder_endpoint_id, \
-            cast_text, content_sha256, byte_size) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+            cast_text, s3_key, content_sha256, byte_size) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (session_id) DO NOTHING \
          RETURNING id",
     )
@@ -115,7 +134,8 @@ pub async fn upload_ssh_recording_handler(
     .bind(&org_id)
     .bind(&network_id)
     .bind(&auth.endpoint_id)
-    .bind(&body.cast_text)
+    .bind(stored_cast_text)
+    .bind(stored_s3_key.as_deref())
     .bind(&computed_sha256)
     .bind(byte_size)
     .fetch_optional(&state.pool)
@@ -139,6 +159,7 @@ pub async fn upload_ssh_recording_handler(
             "ok": true,
             "id": id,
             "sessionId": session_id_str,
+            "s3Key": stored_s3_key,
         })),
     )
         .into_response()
@@ -189,11 +210,114 @@ struct SessionRow {
     duration_ms: Option<i32>,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct SessionScopedDbRow {
+    id: String,
+    organization_id: String,
+    org_slug: Option<String>,
+    network_id: String,
+    network_name: Option<String>,
+    src_endpoint_id: String,
+    dst_endpoint_id: String,
+    src_hostname: Option<String>,
+    dst_hostname: Option<String>,
+    target_user: String,
+    status: String,
+    recorded: bool,
+    started_at: String,
+    ended_at: Option<String>,
+    duration_ms: Option<i32>,
+}
+
 pub async fn list_ssh_sessions_handler(
     State(state): State<SharedState>,
     Query(query): Query<ListSessionsQuery>,
     req: Request<Body>,
 ) -> Response {
+    let limit = query.limit.clamp(1, 200);
+    if !req.headers().contains_key(HDR_ENDPOINT_ID) {
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip().to_canonical());
+        let user = match authenticate_user(&state, req.headers(), peer_ip, false).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return err(StatusCode::UNAUTHORIZED, "authentication required"),
+            Err((c, m)) => return err(c, &m),
+        };
+        if !user.admin && user.permissions.orgs.is_empty() && user.permissions.networks.is_empty() {
+            return err(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
+        }
+        let rows: Vec<SessionScopedDbRow> = if let Some(status) = query.status.as_deref() {
+            match sqlx::query_as(
+                "SELECT s.id, s.organization_id, o.slug AS org_slug, s.network_id, \
+                        n.name AS network_name, s.src_endpoint_id, s.dst_endpoint_id, \
+                        s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
+                        s.started_at, s.ended_at, s.duration_ms \
+                 FROM ssh_sessions s \
+                 LEFT JOIN organization o ON o.id = s.organization_id \
+                 LEFT JOIN networks n ON n.id = s.network_id \
+                 WHERE s.status = $1 \
+                 ORDER BY s.started_at DESC LIMIT $2",
+            )
+            .bind(status)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return internal_err("list_ssh_sessions_user_filtered", e),
+            }
+        } else {
+            match sqlx::query_as(
+                "SELECT s.id, s.organization_id, o.slug AS org_slug, s.network_id, \
+                        n.name AS network_name, s.src_endpoint_id, s.dst_endpoint_id, \
+                        s.src_hostname, s.dst_hostname, s.target_user, s.status, s.recorded, \
+                        s.started_at, s.ended_at, s.duration_ms \
+                 FROM ssh_sessions s \
+                 LEFT JOIN organization o ON o.id = s.organization_id \
+                 LEFT JOIN networks n ON n.id = s.network_id \
+                 ORDER BY s.started_at DESC LIMIT $1",
+            )
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return internal_err("list_ssh_sessions_user", e),
+            }
+        };
+        let filtered: Vec<SessionDbRow> = rows
+            .into_iter()
+            .filter(|r| {
+                let mut orgs = vec![r.organization_id.as_str()];
+                if let Some(ref s) = r.org_slug {
+                    orgs.push(s.as_str());
+                }
+                let mut nets = vec![r.network_id.as_str()];
+                if let Some(ref n) = r.network_name {
+                    nets.push(n.as_str());
+                }
+                user.allows_warp_access(&orgs, &nets, false, false)
+            })
+            .map(|r| SessionDbRow {
+                id: r.id,
+                network_id: r.network_id,
+                src_endpoint_id: r.src_endpoint_id,
+                dst_endpoint_id: r.dst_endpoint_id,
+                src_hostname: r.src_hostname,
+                dst_hostname: r.dst_hostname,
+                target_user: r.target_user,
+                status: r.status,
+                recorded: r.recorded,
+                started_at: r.started_at,
+                ended_at: r.ended_at,
+                duration_ms: r.duration_ms,
+            })
+            .collect();
+        return format_sessions_response(filtered);
+    }
+
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
     let auth = match authenticate(&state, req, &method, &path).await {
@@ -201,7 +325,6 @@ pub async fn list_ssh_sessions_handler(
         Err(AuthError(c, m)) => return err(c, m),
     };
 
-    let limit = query.limit.clamp(1, 200);
     let rows: Vec<SessionDbRow> = if let Some(status) = query.status.as_deref() {
         match sqlx::query_as(
             "SELECT s.id, s.network_id, s.src_endpoint_id, s.dst_endpoint_id, \
@@ -242,6 +365,10 @@ pub async fn list_ssh_sessions_handler(
         }
     };
 
+    format_sessions_response(rows)
+}
+
+fn format_sessions_response(rows: Vec<SessionDbRow>) -> Response {
     let rows = rows
         .into_iter()
         .map(|row| -> anyhow::Result<SessionRow> {
@@ -302,18 +429,97 @@ struct RecordingRow {
     target_user: String,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct RecordingScopedDbRow {
+    id: String,
+    session_id: String,
+    organization_id: String,
+    org_slug: Option<String>,
+    network_id: String,
+    network_name: Option<String>,
+    recorder_endpoint_id: String,
+    content_sha256: String,
+    byte_size: i32,
+    duration_ms: Option<i32>,
+    created_at: String,
+    src_hostname: Option<String>,
+    dst_hostname: Option<String>,
+    target_user: String,
+}
+
 pub async fn list_ssh_recordings_handler(
     State(state): State<SharedState>,
     Query(query): Query<ListSessionsQuery>,
     req: Request<Body>,
 ) -> Response {
+    let limit = query.limit.clamp(1, 200);
+    if !req.headers().contains_key(HDR_ENDPOINT_ID) {
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip().to_canonical());
+        let user = match authenticate_user(&state, req.headers(), peer_ip, false).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return err(StatusCode::UNAUTHORIZED, "authentication required"),
+            Err((c, m)) => return err(c, &m),
+        };
+        if !user.admin && user.permissions.orgs.is_empty() && user.permissions.networks.is_empty() {
+            return err(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
+        }
+        let rows: Vec<RecordingScopedDbRow> = match sqlx::query_as(
+            "SELECT r.id, r.session_id, r.organization_id, o.slug AS org_slug, \
+                    r.network_id, n.name AS network_name, r.recorder_endpoint_id, \
+                    r.content_sha256, r.byte_size, r.duration_ms, r.created_at, \
+                    s.src_hostname, s.dst_hostname, s.target_user \
+             FROM ssh_recordings r \
+             JOIN ssh_sessions s ON s.id = r.session_id \
+             LEFT JOIN organization o ON o.id = r.organization_id \
+             LEFT JOIN networks n ON n.id = r.network_id \
+             ORDER BY r.created_at DESC LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return internal_err("list_ssh_recordings_user", e),
+        };
+        let filtered: Vec<RecordingDbRow> = rows
+            .into_iter()
+            .filter(|r| {
+                let mut orgs = vec![r.organization_id.as_str()];
+                if let Some(ref s) = r.org_slug {
+                    orgs.push(s.as_str());
+                }
+                let mut nets = vec![r.network_id.as_str()];
+                if let Some(ref n) = r.network_name {
+                    nets.push(n.as_str());
+                }
+                user.allows_warp_access(&orgs, &nets, false, false)
+            })
+            .map(|r| RecordingDbRow {
+                id: r.id,
+                session_id: r.session_id,
+                network_id: r.network_id,
+                recorder_endpoint_id: r.recorder_endpoint_id,
+                content_sha256: r.content_sha256,
+                byte_size: r.byte_size,
+                duration_ms: r.duration_ms,
+                created_at: r.created_at,
+                src_hostname: r.src_hostname,
+                dst_hostname: r.dst_hostname,
+                target_user: r.target_user,
+            })
+            .collect();
+        return format_recordings_response(filtered);
+    }
+
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
     let auth = match authenticate(&state, req, &method, &path).await {
         Ok(a) => a,
         Err(AuthError(c, m)) => return err(c, m),
     };
-    let limit = query.limit.clamp(1, 200);
     let rows: Vec<RecordingDbRow> = match sqlx::query_as(
         "SELECT r.id, r.session_id, r.network_id, r.recorder_endpoint_id, \
                 r.content_sha256, r.byte_size, r.duration_ms, r.created_at, \
@@ -333,6 +539,10 @@ pub async fn list_ssh_recordings_handler(
         Err(e) => return internal_err("list_ssh_recordings", e),
     };
 
+    format_recordings_response(rows)
+}
+
+fn format_recordings_response(rows: Vec<RecordingDbRow>) -> Response {
     let rows = rows
         .into_iter()
         .map(|row| -> anyhow::Result<RecordingRow> {
@@ -357,12 +567,16 @@ pub async fn list_ssh_recordings_handler(
     }
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, sqlx::FromRow)]
 struct CastRow {
     cast_text: String,
+    s3_key: Option<String>,
     content_sha256: String,
     session_id: String,
+    organization_id: String,
+    org_slug: Option<String>,
+    network_id: String,
+    network_name: Option<String>,
 }
 
 pub async fn get_ssh_recording_cast_handler(
@@ -370,35 +584,110 @@ pub async fn get_ssh_recording_cast_handler(
     Path(session_id): Path<String>,
     req: Request<Body>,
 ) -> Response {
-    let path = req.uri().path().to_string();
-    let method = req.method().as_str().to_string();
-    let auth = match authenticate(&state, req, &method, &path).await {
-        Ok(a) => a,
-        Err(AuthError(c, m)) => return err(c, m),
-    };
     let sid: Uuid = match session_id.parse() {
         Ok(id) => id,
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid session id"),
     };
 
-    let row: Option<CastRow> = match sqlx::query_as(
-        "SELECT r.cast_text, r.content_sha256, r.session_id \
-         FROM ssh_recordings r \
-         JOIN network_memberships nm ON nm.network_id = r.network_id \
-           AND nm.endpoint_id = $1 AND nm.status = 'active' \
-         WHERE r.session_id = $2 \
-         ORDER BY r.created_at DESC LIMIT 1",
-    )
-    .bind(&auth.endpoint_id)
-    .bind(sid.to_string())
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return internal_err("get_ssh_recording_cast", e),
+    let row: Option<CastRow> = if !req.headers().contains_key(HDR_ENDPOINT_ID) {
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip().to_canonical());
+        let user = match authenticate_user(&state, req.headers(), peer_ip, false).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return err(StatusCode::UNAUTHORIZED, "authentication required"),
+            Err((c, m)) => return err(c, &m),
+        };
+        let fetched: Option<CastRow> = match sqlx::query_as(
+            "SELECT r.cast_text, r.s3_key, r.content_sha256, r.session_id, \
+                    r.organization_id, o.slug AS org_slug, r.network_id, n.name AS network_name \
+             FROM ssh_recordings r \
+             LEFT JOIN organization o ON o.id = r.organization_id \
+             LEFT JOIN networks n ON n.id = r.network_id \
+             WHERE r.session_id = $1 \
+             ORDER BY r.created_at DESC LIMIT 1",
+        )
+        .bind(sid.to_string())
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return internal_err("get_ssh_recording_cast_user", e),
+        };
+        let Some(r) = fetched else {
+            return err(StatusCode::NOT_FOUND, "recording not found");
+        };
+        let mut orgs = vec![r.organization_id.as_str()];
+        if let Some(ref s) = r.org_slug {
+            orgs.push(s.as_str());
+        }
+        let mut nets = vec![r.network_id.as_str()];
+        if let Some(ref n) = r.network_name {
+            nets.push(n.as_str());
+        }
+        if let Err((c, m)) = require_warp_access(&user, &orgs, &nets, false, false) {
+            return err(c, &m);
+        }
+        Some(r)
+    } else {
+        let path = req.uri().path().to_string();
+        let method = req.method().as_str().to_string();
+        let auth = match authenticate(&state, req, &method, &path).await {
+            Ok(a) => a,
+            Err(AuthError(c, m)) => return err(c, m),
+        };
+        match sqlx::query_as(
+            "SELECT r.cast_text, r.s3_key, r.content_sha256, r.session_id, \
+                    r.organization_id, o.slug AS org_slug, r.network_id, n.name AS network_name \
+             FROM ssh_recordings r \
+             LEFT JOIN organization o ON o.id = r.organization_id \
+             LEFT JOIN networks n ON n.id = r.network_id \
+             JOIN network_memberships nm ON nm.network_id = r.network_id \
+               AND nm.endpoint_id = $1 AND nm.status = 'active' \
+             WHERE r.session_id = $2 \
+             ORDER BY r.created_at DESC LIMIT 1",
+        )
+        .bind(&auth.endpoint_id)
+        .bind(sid.to_string())
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return internal_err("get_ssh_recording_cast", e),
+        }
     };
+
     let Some(row) = row else {
         return err(StatusCode::NOT_FOUND, "recording not found");
+    };
+
+    let cast_text = if let Some(ref key) = row.s3_key
+        && !key.is_empty()
+    {
+        let Some(ref s3) = state.s3 else {
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "S3 storage backend not configured for offloaded recording",
+            );
+        };
+        let bytes = match s3.get_object(key).await {
+            Ok(b) => b,
+            Err(e) => return internal_err("get_ssh_recording_s3_get", e),
+        };
+        let actual_sha256 = hex::encode(Sha256::digest(&bytes));
+        if !actual_sha256.eq_ignore_ascii_case(&row.content_sha256) {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "offloaded recording integrity check failed",
+            );
+        }
+        match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => return internal_err("get_ssh_recording_s3_utf8", e),
+        }
+    } else {
+        row.cast_text
     };
 
     (
@@ -406,7 +695,7 @@ pub async fn get_ssh_recording_cast_handler(
         Json(json!({
             "sessionId": row.session_id,
             "contentSha256": row.content_sha256,
-            "castText": row.cast_text,
+            "castText": cast_text,
         })),
     )
         .into_response()

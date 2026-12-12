@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use axum::http::header::HeaderName;
 use clap::Args as ClapArgs;
-pub use oath::config::{LoadedProxyAuth, ProxyAuthConfig, parse_ip_or_cidr};
+pub use oath::config::{
+    LoadedProxyAuth, ProxyAuthConfig, TlsConfig, load_secret_file, parse_ip_or_cidr,
+    resolve_credential_path,
+};
 use secrecy::SecretString;
 use serde::Deserialize;
 
@@ -101,6 +104,18 @@ pub struct Args {
         default_value_t = false
     )]
     pub token_require_registered_jti: bool,
+
+    /// Dynamic PQ JWKS URL fallback when not configured in TOML.
+    #[arg(long, env = "WARP_TOKEN_JWKS_URL")]
+    pub token_jwks_url: Option<String>,
+
+    /// Upstream revocation feed URL fallback when not configured in TOML.
+    #[arg(long, env = "WARP_TOKEN_REVOCATIONS_URL")]
+    pub token_revocations_url: Option<String>,
+
+    /// Shared HMAC secret file for verifying POST /api/v1/internal/revocations webhooks.
+    #[arg(long, env = "WARP_TOKEN_REVOCATION_WEBHOOK_SECRET_FILE")]
+    pub token_revocation_webhook_secret_file: Option<PathBuf>,
 }
 
 impl Args {
@@ -148,6 +163,7 @@ impl Args {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerFileConfig {
     #[serde(default, alias = "database_url", rename = "database-url")]
     pub database_url: Option<String>,
@@ -158,10 +174,77 @@ pub struct ServerFileConfig {
     #[serde(default, alias = "admin_bind", rename = "admin-bind")]
     pub admin_bind: Option<String>,
     #[serde(default)]
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
     pub auth: AuthFileConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    #[serde(default)]
+    pub s3: Option<S3StorageConfig>,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct S3StorageConfig {
+    pub endpoint: String,
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    #[serde(default = "default_true", alias = "force_path_style")]
+    pub force_path_style: bool,
+    #[serde(default, alias = "access_key_file")]
+    pub access_key_file: Option<PathBuf>,
+    #[serde(default, alias = "secret_key_file")]
+    pub secret_key_file: Option<PathBuf>,
+    #[serde(default, alias = "credentials_url")]
+    pub credentials_url: Option<String>,
+    #[serde(default, alias = "token_file")]
+    pub token_file: Option<PathBuf>,
+}
+
+impl S3StorageConfig {
+    pub fn validate(&self) -> Result<()> {
+        let ep = self.endpoint.trim();
+        if !ep.starts_with("http://") && !ep.starts_with("https://") {
+            bail!("[storage.s3] endpoint must start with http:// or https://");
+        }
+        if self.bucket.trim().is_empty() {
+            bail!("[storage.s3] bucket must not be empty");
+        }
+        if self.region.trim().is_empty() {
+            bail!("[storage.s3] region must not be empty");
+        }
+        let has_static = self.access_key_file.is_some() && self.secret_key_file.is_some();
+        let has_ephemeral = self
+            .credentials_url
+            .as_deref()
+            .is_some_and(|u| u.trim().starts_with("http://") || u.trim().starts_with("https://"));
+        if !has_static && !has_ephemeral {
+            bail!(
+                "[storage.s3] requires either (access_key_file + secret_key_file) or credentials_url"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthFileConfig {
     #[serde(default)]
     pub token: Option<TokenAuthConfig>,
@@ -169,7 +252,12 @@ pub struct AuthFileConfig {
     pub proxy: Option<ProxyAuthConfig>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+fn default_jwks_refresh_secs() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenAuthConfig {
     #[serde(default, alias = "hs512_secret_file", rename = "hs512-secret-file")]
     pub hs512_secret_file: Option<PathBuf>,
@@ -179,6 +267,22 @@ pub struct TokenAuthConfig {
     pub mldsa65_pubkey_file: Option<PathBuf>,
     #[serde(default, alias = "hs256_secret_file", rename = "hs256-secret-file")]
     pub hs256_secret_file: Option<PathBuf>,
+    #[serde(default, alias = "jwks_url", rename = "jwks-url")]
+    pub jwks_url: Option<String>,
+    #[serde(
+        default = "default_jwks_refresh_secs",
+        alias = "jwks_refresh_secs",
+        rename = "jwks-refresh-secs"
+    )]
+    pub jwks_refresh_secs: u64,
+    #[serde(default, alias = "revocations_url", rename = "revocations-url")]
+    pub revocations_url: Option<String>,
+    #[serde(
+        default,
+        alias = "revocation_webhook_secret_file",
+        rename = "revocation-webhook-secret-file"
+    )]
+    pub revocation_webhook_secret_file: Option<PathBuf>,
     #[serde(default)]
     pub issuer: Option<String>,
     #[serde(default)]
@@ -191,12 +295,42 @@ pub struct TokenAuthConfig {
     pub require_registered_jti: bool,
 }
 
+impl Default for TokenAuthConfig {
+    fn default() -> Self {
+        Self {
+            hs512_secret_file: None,
+            mldsa65_secret_file: None,
+            mldsa65_pubkey_file: None,
+            hs256_secret_file: None,
+            jwks_url: None,
+            jwks_refresh_secs: default_jwks_refresh_secs(),
+            revocations_url: None,
+            revocation_webhook_secret_file: None,
+            issuer: None,
+            audience: None,
+            require_registered_jti: false,
+        }
+    }
+}
+
 impl TokenAuthConfig {
     pub fn validate(&self) -> Result<()> {
         if let Some(aud) = &self.audience
             && aud.trim().is_empty()
         {
             bail!("[auth.token] audience must not be empty");
+        }
+        if let Some(url) = &self.jwks_url {
+            let trimmed = url.trim();
+            if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                bail!("[auth.token] jwks-url must start with http:// or https://");
+            }
+        }
+        if let Some(url) = &self.revocations_url {
+            let trimmed = url.trim();
+            if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                bail!("[auth.token] revocations-url must start with http:// or https://");
+            }
         }
         Ok(())
     }
@@ -239,11 +373,19 @@ impl ServerFileConfig {
 
     pub fn parse_toml(text: &str) -> Result<Self> {
         let cfg: Self = toml::from_str(text).context("parse server TOML config")?;
+        if let Some(tls) = &cfg.tls
+            && (tls.cert_file.as_os_str().is_empty() || tls.key_file.as_os_str().is_empty())
+        {
+            bail!("[tls] cert-file and key-file must not be empty");
+        }
         if let Some(tok) = &cfg.auth.token {
             tok.validate()?;
         }
         if let Some(proxy) = &cfg.auth.proxy {
             validate_proxy_config(proxy)?;
+        }
+        if let Some(s3) = &cfg.storage.s3 {
+            s3.validate()?;
         }
         Ok(cfg)
     }
@@ -255,7 +397,10 @@ impl ServerFileConfig {
             || args.token_hs256_secret_file.is_some()
             || args.token_issuer.is_some()
             || args.token_audience.is_some()
-            || args.token_require_registered_jti;
+            || args.token_require_registered_jti
+            || args.token_jwks_url.is_some()
+            || args.token_revocations_url.is_some()
+            || args.token_revocation_webhook_secret_file.is_some();
         if has_env_token {
             let tok = self.auth.token.get_or_insert_with(TokenAuthConfig::default);
             if tok.hs512_secret_file.is_none() {
@@ -278,6 +423,16 @@ impl ServerFileConfig {
             }
             if args.token_require_registered_jti {
                 tok.require_registered_jti = true;
+            }
+            if tok.jwks_url.is_none() {
+                tok.jwks_url = args.token_jwks_url.clone();
+            }
+            if tok.revocations_url.is_none() {
+                tok.revocations_url = args.token_revocations_url.clone();
+            }
+            if tok.revocation_webhook_secret_file.is_none() {
+                tok.revocation_webhook_secret_file =
+                    args.token_revocation_webhook_secret_file.clone();
             }
         }
     }

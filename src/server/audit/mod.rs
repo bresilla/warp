@@ -18,5 +18,5 @@ pub use emitter::{AuditEmitter, start_worker};
 pub use event::{Actor, AuditEvent, AuditIngestEvent, AuditIngestRequest, Diff, Target};
 pub use postgres::PostgresPgSink;
 pub use sink::AuditSink;
-pub use stream::{AuditStream, WebhookStream};
+pub use stream::{AuditStream, S3AuditArchiveStream, WebhookStream};
 pub use verify::{VerifyReport, verify_org_chain};

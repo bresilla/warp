@@ -39,6 +39,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0002_unified_auth.sql",
         include_str!("../migrations/0002_unified_auth.sql"),
     ),
+    (
+        "0003_s3_offload.sql",
+        include_str!("../migrations/0003_s3_offload.sql"),
+    ),
 ];
 
 const SYSTEM_USER_ID: &str = "warp-system";
@@ -360,7 +364,7 @@ pub enum TunnelAdminCommand {
         edge: Option<Uuid>,
         #[arg(long)]
         basic_auth_user: Option<String>,
-        #[arg(long, default_value = "bresilla.app")]
+        #[arg(long, default_value = "warp.local")]
         domain: String,
     },
     /// Delete a tunnel by UUID

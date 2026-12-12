@@ -22,6 +22,12 @@ use crate::server::control::ws::run_ws;
 pub fn public_router(state: SharedState) -> Router {
     let standard = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
+        .route(
+            "/api/v1/internal/revocations",
+            post(crate::server::control::user_auth::revocation_webhook_handler),
+        )
         .route(
             "/api/v1/auth/whoami",
             get(crate::server::control::user_auth::whoami_handler),
@@ -177,6 +183,8 @@ pub async fn serve(state: SharedState) -> anyhow::Result<()> {
     let internal = Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/ready", get(ready_handler))
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
         .with_state(state.clone());
 
     let public_listener = tokio::net::TcpListener::bind(state.args.bind_addr()).await?;
@@ -185,17 +193,63 @@ pub async fn serve(state: SharedState) -> anyhow::Result<()> {
     tracing::info!(
         bind = %state.args.bind_addr(),
         internal = %state.args.internal_bind_addr(),
+        tls = state.tls.is_some(),
         "listening"
     );
 
-    let public_srv = axum::serve(
-        public_listener,
-        public.into_make_service_with_connect_info::<SocketAddr>(),
-    );
     let internal_srv = axum::serve(internal_listener, internal);
 
-    tokio::try_join!(public_srv, internal_srv)?;
+    if let Some(ref tls_cfg) = state.tls {
+        let cert = crate::server::control::config::resolve_credential_path(&tls_cfg.cert_file);
+        let key = crate::server::control::config::resolve_credential_path(&tls_cfg.key_file);
+        let acceptor = oath::tls::load_tls_acceptor(&cert, &key)?;
+        let public_srv = serve_tls(public_listener, acceptor, public);
+        tokio::try_join!(public_srv, async {
+            internal_srv.await.map_err(anyhow::Error::from)
+        })?;
+    } else {
+        let public_srv = axum::serve(
+            public_listener,
+            public.into_make_service_with_connect_info::<SocketAddr>(),
+        );
+        tokio::try_join!(public_srv, internal_srv)?;
+    }
     Ok(())
+}
+
+async fn serve_tls(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    router: Router,
+) -> anyhow::Result<()> {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder as AutoBuilder;
+    use tower::ServiceExt;
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let app = router.clone();
+        tokio::spawn(async move {
+            let Ok(tls) = acceptor.accept(stream).await else {
+                return;
+            };
+            let io = TokioIo::new(tls);
+            let svc = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    let app = app.clone();
+                    async move {
+                        req.extensions_mut().insert(ConnectInfo(peer));
+                        let req = req.map(Body::new);
+                        app.oneshot(req).await
+                    }
+                },
+            );
+            let _ = AutoBuilder::new(TokioExecutor::new())
+                .serve_connection_with_upgrades(io, svc)
+                .await;
+        });
+    }
 }
 
 // ---------- helpers ----------
@@ -922,6 +976,42 @@ async fn metrics_handler(State(state): State<SharedState>) -> impl IntoResponse 
         [("content-type", "text/plain; version=0.0.4")],
         state.metrics.render(),
     )
+}
+
+async fn healthz_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "warp",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    )
+}
+
+async fn readyz_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let ok = sqlx::query("SELECT 1").execute(&state.pool).await.is_ok();
+    if ok {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "service": "warp",
+                "version": env!("CARGO_PKG_VERSION"),
+                "db": true,
+            })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "degraded",
+                "service": "warp",
+                "version": env!("CARGO_PKG_VERSION"),
+                "db": false,
+            })),
+        )
+    }
 }
 
 async fn ready_handler(State(state): State<SharedState>) -> impl IntoResponse {

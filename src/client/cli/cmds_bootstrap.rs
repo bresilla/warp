@@ -285,23 +285,16 @@ pub async fn run_login(
         if args.token.is_some() {
             bail!("cannot combine positional token with --web");
         }
-        let minted = run_web_login(&url).await?;
-        eprintln!(
-            "authenticated as {} via web exchange ({})",
-            minted.sub, minted.alg
-        );
-        Some(minted.token)
+        let token = run_web_login(&url).await?;
+        eprintln!("authenticated via web exchange");
+        Some(token)
     } else if args.ssh {
         if args.token.is_some() {
             bail!("cannot combine positional token with --ssh");
         }
-        let minted =
-            run_ssh_login(&url, args.identity.as_deref(), args.username.as_deref()).await?;
-        eprintln!(
-            "authenticated as {} via SSH signature ({})",
-            minted.sub, minted.alg
-        );
-        Some(minted.token)
+        let token = run_ssh_login(&url, args.identity.as_deref(), args.username.as_deref()).await?;
+        eprintln!("authenticated via SSH signature");
+        Some(token)
     } else {
         resolve_direct_login_token(args.token.as_deref())?
     };

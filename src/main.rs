@@ -46,6 +46,11 @@ enum Command {
     Admin(AdminArgs),
     /// Run the Warp local mesh agent daemon
     Agent(DaemonCli),
+    /// Validate a Warp server TOML config file and exit
+    CheckConfig {
+        #[arg(long, env = "WARP_SERVER_CONFIG")]
+        config: PathBuf,
+    },
     #[command(flatten)]
     Client(ClientCommand),
 }
@@ -89,6 +94,11 @@ async fn async_main() -> Result<()> {
         Command::Relay(args) => relay::run_cli(args).await,
         Command::Admin(args) => admin::run(args).await,
         Command::Agent(args) => warp::client::agent::run_daemon(args).await,
+        Command::CheckConfig { config } => {
+            let _ = warp::server::control::config::ServerFileConfig::load(&config)?;
+            println!("config ok: {}", config.display());
+            Ok(())
+        }
         Command::Client(cmd) => {
             let client_ctx = cli::server_config::ClientContext {
                 config_path: cli.config,

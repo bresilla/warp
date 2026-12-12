@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::server::control::auth::{AuthError, authenticate};
 use crate::server::control::db;
+use crate::server::control::device_handlers::authenticate_device_or_user;
 use crate::server::control::pg_inet;
 use crate::server::control::state::SharedState;
 use crate::server::control::token_hash::hash_token;
@@ -475,9 +476,9 @@ pub async fn create_tunnel_handler(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
-    let auth = match authenticate(&state, req, &method, &path).await {
+    let auth = match authenticate_device_or_user(&state, req, &method, &path, true).await {
         Ok(a) => a,
-        Err(AuthError(c, m)) => return err(c, m),
+        Err((c, m)) => return err(c, &m),
     };
     let body: CreateTunnelBody = match serde_json::from_slice(&auth.body) {
         Ok(v) => v,
@@ -777,9 +778,9 @@ pub async fn create_subnet_route_handler(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
-    let auth = match authenticate(&state, req, &method, &path).await {
+    let auth = match authenticate_device_or_user(&state, req, &method, &path, true).await {
         Ok(a) => a,
-        Err(AuthError(c, m)) => return err(c, m),
+        Err((c, m)) => return err(c, &m),
     };
     let body: CreateSubnetRouteBody = match serde_json::from_slice(&auth.body) {
         Ok(v) => v,

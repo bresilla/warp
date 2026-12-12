@@ -1,9 +1,14 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use rand::RngExt;
+use uuid::Uuid;
 
 use crate::server::audit::event::AuditEvent;
+use crate::server::control::s3::S3Client;
 
 #[async_trait]
 pub trait AuditStream: Send + Sync {
@@ -89,5 +94,47 @@ impl AuditStream for WebhookStream {
             }
         }
         Ok(())
+    }
+}
+
+/// Generic S3 OCSF NDJSON audit archive exporter.
+pub struct S3AuditArchiveStream {
+    s3: Arc<S3Client>,
+}
+
+impl S3AuditArchiveStream {
+    pub fn new(s3: Arc<S3Client>) -> Self {
+        Self { s3 }
+    }
+}
+
+#[async_trait]
+impl AuditStream for S3AuditArchiveStream {
+    fn name(&self) -> &str {
+        "s3-archive"
+    }
+
+    fn clone_box(&self) -> Box<dyn AuditStream> {
+        Box::new(Self {
+            s3: self.s3.clone(),
+        })
+    }
+
+    async fn send_batch(&self, events: &[AuditEvent]) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut ndjson = String::new();
+        for ev in events {
+            ndjson.push_str(&serde_json::to_string(ev)?);
+            ndjson.push('\n');
+        }
+        let zoned = Timestamp::now().to_zoned(TimeZone::UTC);
+        let date_path = zoned.strftime("%Y/%m/%d").to_string();
+        let rel = format!("audit-archives/{date_path}/{}.ndjson", Uuid::now_v7());
+        let key = self.s3.object_key(&rel);
+        self.s3
+            .put_object(&key, ndjson.as_bytes(), "application/x-ndjson")
+            .await
     }
 }

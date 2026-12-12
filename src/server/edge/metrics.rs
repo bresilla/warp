@@ -146,6 +146,22 @@ pub fn spawn_metrics_server(metrics: EdgeMetrics, bind: String) {
                 let (status, content_type, body) = match path.split('?').next().unwrap_or(path) {
                     "/metrics" => ("200 OK", "text/plain; version=0.0.4", m.render()),
                     "/ready" => ("200 OK", "text/plain", "ok\n".into()),
+                    "/healthz" => (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            r#"{{"status":"ok","service":"warp-edge","version":"{}"}}"#,
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                    ),
+                    "/readyz" => (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            r#"{{"status":"ready","service":"warp-edge","version":"{}"}}"#,
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                    ),
                     _ => ("404 Not Found", "text/plain", "not found\n".into()),
                 };
                 let resp = format!(

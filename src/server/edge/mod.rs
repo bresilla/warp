@@ -1,7 +1,7 @@
-mod acme;
+pub mod acme;
 mod agent_accept;
 mod control;
-mod https;
+pub mod https;
 mod metrics;
 mod registry;
 mod tcp;
@@ -10,6 +10,8 @@ mod usage;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::server::common::EDGE_ALPN;
 use anyhow::Context;
@@ -17,6 +19,9 @@ use clap::Subcommand;
 use iroh::{Endpoint, SecretKey, endpoint::presets};
 
 use crate::server::edge::agent_accept::AuthStore;
+use crate::server::edge::https::{
+    EdgeProxyAuth, ForwardAuthConfig, LoadedForwardAuth, SharedTlsAcceptor,
+};
 use crate::server::edge::metrics::EdgeMetrics;
 use crate::server::edge::registry::TunnelRegistry;
 use crate::server::edge::tcp::TcpMappingManager;
@@ -71,6 +76,31 @@ pub struct RunArgs {
     /// Internal bind for /metrics and /ready
     #[arg(long, env = "WARP_EDGE_METRICS_BIND", default_value = "127.0.0.1:9090")]
     metrics_bind: String,
+    /// Optional external HTTP forward_auth endpoint URL (enables HTTP-aware reverse proxy mode)
+    #[arg(long, env = "WARP_EDGE_FORWARD_AUTH_URL")]
+    forward_auth_url: Option<String>,
+    /// Comma-separated response headers copied from forward_auth 2xx responses onto upstream requests
+    #[arg(
+        long,
+        env = "WARP_EDGE_FORWARD_AUTH_COPY_HEADERS",
+        default_value = "X-Forwarded-Preferred-Username,X-Forwarded-User,X-Forwarded-Groups,X-Proxy-Secret"
+    )]
+    forward_auth_copy_headers: String,
+    /// Optional shared secret file injected as X-Proxy-Secret on authenticated upstream requests
+    #[arg(long, env = "WARP_EDGE_FORWARD_AUTH_SECRET_FILE")]
+    forward_auth_secret_file: Option<PathBuf>,
+    /// Optional browser login redirect URL used when forward_auth returns 401 to HTML clients
+    #[arg(long, env = "WARP_EDGE_FORWARD_AUTH_LOGIN_REDIRECT")]
+    forward_auth_login_redirect: Option<String>,
+    /// Optional PQ JWKS URL for local Bearer JWT verification on edge routes
+    #[arg(long, env = "WARP_EDGE_JWKS_URL")]
+    jwks_url: Option<String>,
+    /// Optional expected JWT issuer when --jwks-url is set
+    #[arg(long, env = "WARP_EDGE_JWKS_ISSUER")]
+    jwks_issuer: Option<String>,
+    /// Optional expected JWT audience when --jwks-url is set
+    #[arg(long, env = "WARP_EDGE_JWKS_AUDIENCE")]
+    jwks_audience: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -98,6 +128,24 @@ pub struct RegisterArgs {
     acme_staging: bool,
     #[arg(long, env = "WARP_EDGE_METRICS_BIND", default_value = "127.0.0.1:9090")]
     metrics_bind: String,
+    #[arg(long, env = "WARP_EDGE_FORWARD_AUTH_URL")]
+    forward_auth_url: Option<String>,
+    #[arg(
+        long,
+        env = "WARP_EDGE_FORWARD_AUTH_COPY_HEADERS",
+        default_value = "X-Forwarded-Preferred-Username,X-Forwarded-User,X-Forwarded-Groups,X-Proxy-Secret"
+    )]
+    forward_auth_copy_headers: String,
+    #[arg(long, env = "WARP_EDGE_FORWARD_AUTH_SECRET_FILE")]
+    forward_auth_secret_file: Option<PathBuf>,
+    #[arg(long, env = "WARP_EDGE_FORWARD_AUTH_LOGIN_REDIRECT")]
+    forward_auth_login_redirect: Option<String>,
+    #[arg(long, env = "WARP_EDGE_JWKS_URL")]
+    jwks_url: Option<String>,
+    #[arg(long, env = "WARP_EDGE_JWKS_ISSUER")]
+    jwks_issuer: Option<String>,
+    #[arg(long, env = "WARP_EDGE_JWKS_AUDIENCE")]
+    jwks_audience: Option<String>,
 }
 
 pub async fn run_cli(cli: EdgeArgs) -> anyhow::Result<()> {
@@ -119,6 +167,13 @@ pub async fn run_cli(cli: EdgeArgs) -> anyhow::Result<()> {
                 acme_dir: args.acme_dir,
                 acme_staging: args.acme_staging,
                 metrics_bind: args.metrics_bind,
+                forward_auth_url: args.forward_auth_url,
+                forward_auth_copy_headers: args.forward_auth_copy_headers,
+                forward_auth_secret_file: args.forward_auth_secret_file,
+                forward_auth_login_redirect: args.forward_auth_login_redirect,
+                jwks_url: args.jwks_url,
+                jwks_issuer: args.jwks_issuer,
+                jwks_audience: args.jwks_audience,
             })
             .await
         }
@@ -138,6 +193,13 @@ struct RunConfig {
     acme_dir: Option<PathBuf>,
     acme_staging: bool,
     metrics_bind: String,
+    forward_auth_url: Option<String>,
+    forward_auth_copy_headers: String,
+    forward_auth_secret_file: Option<PathBuf>,
+    forward_auth_login_redirect: Option<String>,
+    jwks_url: Option<String>,
+    jwks_issuer: Option<String>,
+    jwks_audience: Option<String>,
 }
 
 impl RunConfig {
@@ -155,7 +217,55 @@ impl RunConfig {
             acme_dir: a.acme_dir,
             acme_staging: a.acme_staging,
             metrics_bind: a.metrics_bind,
+            forward_auth_url: a.forward_auth_url,
+            forward_auth_copy_headers: a.forward_auth_copy_headers,
+            forward_auth_secret_file: a.forward_auth_secret_file,
+            forward_auth_login_redirect: a.forward_auth_login_redirect,
+            jwks_url: a.jwks_url,
+            jwks_issuer: a.jwks_issuer,
+            jwks_audience: a.jwks_audience,
         }
+    }
+
+    fn build_proxy_auth(&self) -> anyhow::Result<EdgeProxyAuth> {
+        let forward_auth = match self.forward_auth_url.as_deref().map(str::trim) {
+            Some(url) if !url.is_empty() => {
+                let copy_headers: Vec<String> = self
+                    .forward_auth_copy_headers
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let cfg = ForwardAuthConfig {
+                    url: url.to_string(),
+                    copy_headers,
+                    shared_secret_file: self.forward_auth_secret_file.clone(),
+                    login_redirect: self.forward_auth_login_redirect.clone(),
+                };
+                Some(Arc::new(LoadedForwardAuth::from_config(&cfg)?))
+            }
+            _ => None,
+        };
+        let (token_verifier, jwks_url) = match self.jwks_url.as_deref().map(str::trim) {
+            Some(url) if !url.is_empty() => {
+                let verifier = oath::token::TokenVerifier::from_materials(
+                    None,
+                    None,
+                    None,
+                    None,
+                    self.jwks_issuer.clone(),
+                    self.jwks_audience.clone(),
+                )?;
+                verifier.spawn_jwks_refresher(url.to_string(), Duration::from_secs(300));
+                (Some(Arc::new(verifier)), Some(url.to_string()))
+            }
+            _ => (None, None),
+        };
+        Ok(EdgeProxyAuth {
+            forward_auth,
+            token_verifier,
+            jwks_url,
+        })
     }
 }
 
@@ -208,7 +318,12 @@ async fn run(cfg: RunConfig) -> anyhow::Result<()> {
         metrics.clone(),
     );
 
-    let (cert_pem, key_pem) = match load_tls_material(&cfg, &state_dir, &metrics).await {
+    let proxy_auth = cfg
+        .build_proxy_auth()
+        .context("configure edge proxy auth")?;
+
+    let (cert_pem, key_pem, acme_handle) = match load_tls_material(&cfg, &state_dir, &metrics).await
+    {
         Ok(v) => v,
         Err(e) => {
             if cfg.acme_domain.is_some() {
@@ -217,11 +332,31 @@ async fn run(cfg: RunConfig) -> anyhow::Result<()> {
             return Err(e);
         }
     };
-    let cert_valid_until = https::cert_valid_until(&cert_pem);
-    if let Some(ref until) = cert_valid_until {
+    let cert_valid_until = Arc::new(parking_lot::RwLock::new(https::cert_valid_until(&cert_pem)));
+    if let Some(ref until) = *cert_valid_until.read() {
         tracing::info!(cert_valid_until = %until, "TLS certificate loaded");
     }
-    let acceptor = https::build_tls_acceptor(&cert_pem, &key_pem)?;
+    let acceptor = SharedTlsAcceptor::new(https::build_tls_acceptor(&cert_pem, &key_pem)?);
+    if let Some((acme_cfg, challenges)) = acme_handle {
+        let renew_acceptor = acceptor.clone();
+        let renew_valid_until = cert_valid_until.clone();
+        let renew_metrics = metrics.clone();
+        acme::spawn_renewal_loop(
+            acme_cfg,
+            challenges,
+            Duration::from_secs(12 * 3600),
+            move |new_cert, new_key| match https::build_tls_acceptor(&new_cert, &new_key) {
+                Ok(new_acceptor) => {
+                    *renew_valid_until.write() = https::cert_valid_until(&new_cert);
+                    renew_acceptor.swap(new_acceptor);
+                }
+                Err(e) => {
+                    renew_metrics.acme_failure();
+                    tracing::error!(?e, "failed to build TLS acceptor for renewed ACME cert");
+                }
+            },
+        );
+    }
     let bind: SocketAddr = cfg.https_bind.parse().context("parse https-bind")?;
 
     let control_client = if let (Some(control_url), Some(token)) = (&cfg.control_url, &cfg.token) {
@@ -269,7 +404,7 @@ async fn run(cfg: RunConfig) -> anyhow::Result<()> {
     }
 
     tokio::select! {
-        r = https::serve_https(bind, acceptor, registry, auth, control_client, metrics) => r?,
+        r = https::serve_https(bind, acceptor, registry, auth, control_client, proxy_auth, metrics) => r?,
         _ = tokio::signal::ctrl_c() => tracing::info!("ctrl-c, shutting down"),
     }
 
@@ -296,14 +431,18 @@ async fn load_tls_material(
     cfg: &RunConfig,
     state_dir: &std::path::Path,
     metrics: &EdgeMetrics,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(
+    String,
+    String,
+    Option<(acme::AcmeConfig, acme::ChallengeMap)>,
+)> {
     match (&cfg.cert, &cfg.key, &cfg.acme_domain) {
         (Some(c), Some(k), _) => {
             let cert =
                 std::fs::read_to_string(c).with_context(|| format!("read cert {}", c.display()))?;
             let key =
                 std::fs::read_to_string(k).with_context(|| format!("read key {}", k.display()))?;
-            Ok((cert, key))
+            Ok((cert, key, None))
         }
         (None, None, Some(domains_raw)) => {
             let domains = acme::AcmeConfig::parse_domains(domains_raw)?;
@@ -318,8 +457,8 @@ async fn load_tls_material(
                 staging: cfg.acme_staging,
                 http_bind: "0.0.0.0:80".parse()?,
             };
-            match acme::obtain_or_load(&acme_cfg).await {
-                Ok(v) => Ok(v),
+            match acme::obtain_or_load_with_challenges(&acme_cfg).await {
+                Ok((cert, key, challenges)) => Ok((cert, key, Some((acme_cfg, challenges)))),
                 Err(e) => {
                     metrics.acme_failure();
                     Err(e)
@@ -330,7 +469,8 @@ async fn load_tls_material(
             tracing::warn!(
                 "no --cert/--key or --acme-domain - generating ephemeral self-signed cert"
             );
-            https::generate_dev_cert("warp-edge.local")
+            let (cert, key) = https::generate_dev_cert("warp-edge.local")?;
+            Ok((cert, key, None))
         }
         _ => {
             anyhow::bail!(

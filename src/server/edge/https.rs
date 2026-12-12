@@ -1,45 +1,180 @@
 //! Public HTTPS listener - TLS terminate by SNI, reverse-tunnel splice to agent.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use arc_swap::ArcSwap;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
+use axum::http::header::{
+    ACCEPT, AUTHORIZATION, CONNECTION, COOKIE, HOST, HeaderName, HeaderValue, LOCATION,
+    TRANSFER_ENCODING,
+};
+use axum::http::{
+    HeaderMap, Request as HttpRequest, Response as HttpResponse, StatusCode, Version,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
+use oath::config::load_secret_file;
+use oath::proxy::parse_bearer_header;
+use oath::token::TokenVerifier;
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
+use zeroize::Zeroizing;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_HTTPS: usize = 2048;
 
+const UNTRUSTED_IDENTITY_HEADERS: &[&str] = &[
+    "x-forwarded-preferred-username",
+    "x-forwarded-user",
+    "x-forwarded-groups",
+    "x-proxy-secret",
+];
+
 use crate::server::edge::agent_accept::AuthStore;
 use crate::server::edge::control::ControlClient;
 use crate::server::edge::metrics::EdgeMetrics;
 use crate::server::edge::registry::TunnelRegistry;
-use crate::server::edge::transport::AgentStream;
+use crate::server::edge::transport::{AgentStream, AgentTransport};
+
+#[derive(Clone)]
+pub struct SharedTlsAcceptor {
+    inner: Arc<ArcSwap<TlsAcceptor>>,
+}
+
+impl SharedTlsAcceptor {
+    pub fn new(acceptor: TlsAcceptor) -> Self {
+        Self {
+            inner: Arc::new(ArcSwap::from_pointee(acceptor)),
+        }
+    }
+
+    pub fn current(&self) -> Arc<TlsAcceptor> {
+        self.inner.load_full()
+    }
+
+    pub fn swap(&self, acceptor: TlsAcceptor) {
+        self.inner.store(Arc::new(acceptor));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ForwardAuthConfig {
+    pub url: String,
+    pub copy_headers: Vec<String>,
+    pub shared_secret_file: Option<PathBuf>,
+    pub login_redirect: Option<String>,
+}
+
+pub struct LoadedForwardAuth {
+    pub url: String,
+    pub copy_headers: Vec<HeaderName>,
+    pub shared_secret: Option<Zeroizing<String>>,
+    pub login_redirect: Option<String>,
+    client: reqwest::Client,
+}
+
+impl LoadedForwardAuth {
+    pub fn from_config(cfg: &ForwardAuthConfig) -> anyhow::Result<Self> {
+        let shared_secret = match cfg.shared_secret_file.as_deref() {
+            Some(p) => Some(load_secret_file(p, "forward-auth shared-secret-file")?),
+            None => None,
+        };
+        Self::from_parts(
+            cfg.url.clone(),
+            &cfg.copy_headers,
+            shared_secret,
+            cfg.login_redirect.clone(),
+        )
+    }
+
+    pub fn from_parts(
+        url: String,
+        copy_headers: &[String],
+        shared_secret: Option<Zeroizing<String>>,
+        login_redirect: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            bail!("forward_auth.url must start with http:// or https://");
+        }
+        let mut parsed_headers = Vec::with_capacity(copy_headers.len());
+        for raw in copy_headers {
+            let name = raw.trim();
+            if name.is_empty() {
+                continue;
+            }
+            parsed_headers.push(
+                HeaderName::from_bytes(name.as_bytes())
+                    .with_context(|| format!("invalid forward_auth copy header {name:?}"))?,
+            );
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .context("build forward_auth HTTP client")?;
+        Ok(Self {
+            url: trimmed.to_string(),
+            copy_headers: parsed_headers,
+            shared_secret,
+            login_redirect: login_redirect
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            client,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct EdgeProxyAuth {
+    pub forward_auth: Option<Arc<LoadedForwardAuth>>,
+    pub token_verifier: Option<Arc<TokenVerifier>>,
+    pub jwks_url: Option<String>,
+}
+
+impl EdgeProxyAuth {
+    pub fn is_http_proxy_enabled(&self) -> bool {
+        self.forward_auth.is_some() || self.token_verifier.is_some()
+    }
+}
 
 pub async fn serve_https(
     bind: SocketAddr,
-    acceptor: TlsAcceptor,
+    acceptor: SharedTlsAcceptor,
     registry: TunnelRegistry,
     auth: AuthStore,
     control: Option<ControlClient>,
+    proxy_auth: EdgeProxyAuth,
     metrics: EdgeMetrics,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind)
         .await
         .with_context(|| format!("bind HTTPS {bind}"))?;
-    tracing::info!(%bind, "HTTPS listener ready");
+    tracing::info!(
+        %bind,
+        http_proxy = proxy_auth.is_http_proxy_enabled(),
+        "HTTPS listener ready"
+    );
 
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTPS));
     loop {
@@ -50,15 +185,18 @@ pub async fn serve_https(
             drop(tcp);
             continue;
         };
-        let acceptor = acceptor.clone();
+        let acceptor = acceptor.current();
         let registry = registry.clone();
         let auth = auth.clone();
         let control = control.clone();
+        let proxy_auth = proxy_auth.clone();
         let metrics = metrics.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) =
-                handle_https_client(tcp, peer, acceptor, registry, auth, control, metrics).await
+            if let Err(e) = handle_https_client(
+                tcp, peer, acceptor, registry, auth, control, proxy_auth, metrics,
+            )
+            .await
             {
                 tracing::debug!(?e, %peer, "HTTPS session ended");
             }
@@ -66,13 +204,15 @@ pub async fn serve_https(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_https_client(
     tcp: TcpStream,
     peer: SocketAddr,
-    acceptor: TlsAcceptor,
+    acceptor: Arc<TlsAcceptor>,
     registry: TunnelRegistry,
     auth: AuthStore,
     control: Option<ControlClient>,
+    proxy_auth: EdgeProxyAuth,
     metrics: EdgeMetrics,
 ) -> anyhow::Result<()> {
     metrics.http_request();
@@ -117,6 +257,20 @@ async fn handle_https_client(
         let _ = tls.write_all(resp.as_bytes()).await;
         let _ = tls.shutdown().await;
         bail!("missing auth metadata for tunnel {}", slot.subdomain);
+    }
+
+    if proxy_auth.is_http_proxy_enabled() {
+        return serve_http_reverse_proxy(
+            tls,
+            peer,
+            host,
+            slot.tunnel_id.clone(),
+            transport,
+            proxy_auth,
+            control,
+            metrics,
+        )
+        .await;
     }
 
     let basic_user = tunnel_auth
@@ -196,6 +350,375 @@ async fn handle_https_client(
             );
         }
     }
+    Ok(())
+}
+
+struct AgentIo(AgentStream);
+
+impl AsyncRead for AgentIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AgentIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.0.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.0.send), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.0.send), cx)
+    }
+}
+
+pub fn sanitize_and_set_forwarding_headers(
+    headers: &mut HeaderMap,
+    peer_ip: IpAddr,
+    host: &str,
+    method: &str,
+    uri: &str,
+    extra_strip: &[HeaderName],
+) {
+    for name in UNTRUSTED_IDENTITY_HEADERS {
+        headers.remove(*name);
+    }
+    for name in extra_strip {
+        headers.remove(name);
+    }
+    if let Ok(v) = HeaderValue::from_str(&peer_ip.to_canonical().to_string()) {
+        headers.insert(HeaderName::from_static("x-forwarded-for"), v);
+    }
+    headers.insert(
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static("https"),
+    );
+    if let Ok(v) = HeaderValue::from_str(host) {
+        headers.insert(HeaderName::from_static("x-forwarded-host"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(method) {
+        headers.insert(HeaderName::from_static("x-forwarded-method"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(uri) {
+        headers.insert(HeaderName::from_static("x-forwarded-uri"), v);
+    }
+}
+
+fn plain_response(status: StatusCode, body: &'static str) -> HttpResponse<Full<Bytes>> {
+    HttpResponse::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .expect("static HTTP response")
+}
+
+pub async fn evaluate_proxy_auth(
+    proxy_auth: &EdgeProxyAuth,
+    req_headers: &mut HeaderMap,
+    peer_ip: IpAddr,
+    host: &str,
+    method: &str,
+    uri: &str,
+) -> Result<(), Box<HttpResponse<Full<Bytes>>>> {
+    let extra_strip: &[HeaderName] = proxy_auth
+        .forward_auth
+        .as_deref()
+        .map(|fa| fa.copy_headers.as_slice())
+        .unwrap_or(&[]);
+    sanitize_and_set_forwarding_headers(req_headers, peer_ip, host, method, uri, extra_strip);
+
+    if let Some(ref verifier) = proxy_auth.token_verifier
+        && let Some(bearer_res) = parse_bearer_header(req_headers)
+    {
+        match bearer_res.ok().and_then(|tok| verifier.verify(tok).ok()) {
+            Some(claims) => {
+                if let Ok(v) = HeaderValue::from_str(&claims.sub) {
+                    req_headers.insert(
+                        HeaderName::from_static("x-forwarded-preferred-username"),
+                        v.clone(),
+                    );
+                    req_headers.insert(HeaderName::from_static("x-forwarded-user"), v);
+                }
+                if claims.servworks.admin {
+                    req_headers.insert(
+                        HeaderName::from_static("x-forwarded-groups"),
+                        HeaderValue::from_static("servworks_admins"),
+                    );
+                }
+                if let Some(ref fa) = proxy_auth.forward_auth
+                    && let Some(ref secret) = fa.shared_secret
+                    && let Ok(v) = HeaderValue::from_str(secret.as_str())
+                {
+                    req_headers.insert(HeaderName::from_static("x-proxy-secret"), v);
+                }
+                return Ok(());
+            }
+            None if proxy_auth.forward_auth.is_none() => {
+                return Err(Box::new(plain_response(
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized\n",
+                )));
+            }
+            None => {}
+        }
+    }
+
+    let Some(ref fa) = proxy_auth.forward_auth else {
+        if proxy_auth.token_verifier.is_some() {
+            return Err(Box::new(plain_response(
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized\n",
+            )));
+        }
+        return Ok(());
+    };
+
+    let mut auth_req = fa.client.get(&fa.url);
+    for hdr_name in [
+        COOKIE,
+        AUTHORIZATION,
+        ACCEPT,
+        HeaderName::from_static("x-forwarded-for"),
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderName::from_static("x-forwarded-host"),
+        HeaderName::from_static("x-forwarded-method"),
+        HeaderName::from_static("x-forwarded-uri"),
+    ] {
+        for val in req_headers.get_all(&hdr_name) {
+            auth_req = auth_req.header(&hdr_name, val);
+        }
+    }
+
+    let auth_resp = match auth_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(?e, url = %fa.url, "forward_auth upstream request failed");
+            return Err(Box::new(plain_response(
+                StatusCode::BAD_GATEWAY,
+                "Bad Gateway (auth service unreachable)\n",
+            )));
+        }
+    };
+
+    let status = auth_resp.status();
+    if status.is_success() {
+        for name in &fa.copy_headers {
+            for val in auth_resp.headers().get_all(name) {
+                req_headers.append(name.clone(), val.clone());
+            }
+        }
+        if let Some(ref secret) = fa.shared_secret
+            && !req_headers.contains_key("x-proxy-secret")
+            && let Ok(v) = HeaderValue::from_str(secret.as_str())
+        {
+            req_headers.insert(HeaderName::from_static("x-proxy-secret"), v);
+        }
+        return Ok(());
+    }
+
+    if status == StatusCode::UNAUTHORIZED
+        && let Some(ref login_redirect) = fa.login_redirect
+        && req_headers
+            .get(ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/html"))
+        && let Ok(loc) = HeaderValue::from_str(login_redirect)
+    {
+        return Err(Box::new(
+            HttpResponse::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, loc)
+                .body(Full::new(Bytes::new()))
+                .expect("redirect response"),
+        ));
+    }
+
+    if status.is_redirection()
+        || status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+    {
+        let resp_headers = auth_resp.headers().clone();
+        let body_bytes = auth_resp.bytes().await.unwrap_or_default();
+        let mut builder = HttpResponse::builder().status(status);
+        for (k, v) in &resp_headers {
+            if k == TRANSFER_ENCODING || k == CONNECTION {
+                continue;
+            }
+            builder = builder.header(k, v);
+        }
+        let resp = builder
+            .body(Full::new(body_bytes))
+            .unwrap_or_else(|_| plain_response(status, "Auth rejected\n"));
+        return Err(Box::new(resp));
+    }
+
+    Err(Box::new(plain_response(
+        StatusCode::BAD_GATEWAY,
+        "Bad Gateway (unexpected auth status)\n",
+    )))
+}
+
+pub async fn forward_http_request_over_io<IO>(
+    upstream_io: IO,
+    mut req: HttpRequest<Full<Bytes>>,
+    host: &str,
+) -> anyhow::Result<HttpResponse<Full<Bytes>>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    *req.version_mut() = Version::HTTP_11;
+    if !req.headers().contains_key(HOST)
+        && let Ok(hv) = HeaderValue::from_str(host)
+    {
+        req.headers_mut().insert(HOST, hv);
+    }
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(upstream_io))
+        .await
+        .context("upstream HTTP/1.1 handshake")?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!(?e, "upstream HTTP connection ended");
+        }
+    });
+    let resp = sender
+        .send_request(req)
+        .await
+        .context("forward request to upstream")?;
+    let (parts, body) = resp.into_parts();
+    let bytes = body
+        .collect()
+        .await
+        .context("read upstream response body")?
+        .to_bytes();
+    Ok(HttpResponse::from_parts(parts, Full::new(bytes)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_http_reverse_proxy(
+    tls: TlsStream<TcpStream>,
+    peer: SocketAddr,
+    host: String,
+    tunnel_id: String,
+    transport: Arc<dyn AgentTransport>,
+    proxy_auth: EdgeProxyAuth,
+    control: Option<ControlClient>,
+    metrics: EdgeMetrics,
+) -> anyhow::Result<()> {
+    let io = TokioIo::new(tls);
+    let svc = service_fn(move |req: HttpRequest<Incoming>| {
+        let host = host.clone();
+        let tunnel_id = tunnel_id.clone();
+        let transport = transport.clone();
+        let proxy_auth = proxy_auth.clone();
+        let control = control.clone();
+        let metrics = metrics.clone();
+        async move {
+            let started = Instant::now();
+            let method = req.method().as_str().to_string();
+            let uri = req.uri().to_string();
+            let path = req.uri().path().to_string();
+
+            let (mut parts, body) = req.into_parts();
+            let req_bytes = match body.collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => {
+                    return Ok::<_, hyper::Error>(plain_response(
+                        StatusCode::BAD_REQUEST,
+                        "Bad Request\n",
+                    ));
+                }
+            };
+
+            let effective_host = parts
+                .headers
+                .get(HOST)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&host)
+                .to_string();
+
+            if let Err(auth_resp) = evaluate_proxy_auth(
+                &proxy_auth,
+                &mut parts.headers,
+                peer.ip(),
+                &effective_host,
+                &method,
+                &uri,
+            )
+            .await
+            {
+                let status = auth_resp.status().as_u16() as i32;
+                if let Some(ref client) = control {
+                    let latency_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+                    client.spawn_traffic_log(
+                        tunnel_id,
+                        method,
+                        path,
+                        status,
+                        latency_ms,
+                        Some(peer.ip().to_string()),
+                        None,
+                    );
+                }
+                return Ok(*auth_resp);
+            }
+
+            let upstream_stream = match transport.open_raw().await {
+                Ok(s) => s,
+                Err(e) => {
+                    metrics.forward_failure("open_stream");
+                    tracing::debug!(?e, "open upstream stream failed");
+                    return Ok(plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n"));
+                }
+            };
+
+            let out_req = HttpRequest::from_parts(parts, Full::new(req_bytes));
+            match forward_http_request_over_io(AgentIo(upstream_stream), out_req, &effective_host)
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status().as_u16() as i32;
+                    if let Some(ref client) = control {
+                        let latency_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+                        client.spawn_traffic_log(
+                            tunnel_id,
+                            method,
+                            path,
+                            status,
+                            latency_ms,
+                            Some(peer.ip().to_string()),
+                            None,
+                        );
+                    }
+                    Ok(resp)
+                }
+                Err(e) => {
+                    metrics.forward_failure("http_proxy");
+                    tracing::debug!(?e, "upstream HTTP proxy failed");
+                    Ok(plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n"))
+                }
+            }
+        }
+    });
+
+    AutoHttpBuilder::new(TokioExecutor::new())
+        .serve_connection(io, svc)
+        .await
+        .map_err(|e| anyhow::anyhow!("edge HTTP reverse proxy error: {e}"))?;
     Ok(())
 }
 
@@ -385,7 +908,7 @@ pub fn build_tls_acceptor(cert_pem: &str, key_pem: &str) -> anyhow::Result<TlsAc
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("rustls ServerConfig")?;
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 

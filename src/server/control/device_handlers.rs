@@ -1,17 +1,82 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 use axum::Json;
-use axum::body::Body;
-use axum::extract::State;
+use axum::body::{Body, to_bytes};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::server::control::auth::{AuthError, authenticate};
+use crate::server::common::HDR_ENDPOINT_ID;
+use crate::server::control::auth::{AuthError, AuthedRequest, authenticate};
 use crate::server::control::device_labels::{labels_to_json, merge_labels, normalize_labels};
 use crate::server::control::pg_notify;
 use crate::server::control::state::SharedState;
+use crate::server::control::user_auth::{
+    authenticate_user, require_warp_access, resolve_device_scope,
+};
+
+fn target_endpoint_id(req: &Request<Body>) -> Option<String> {
+    if let Some(q) = req.uri().query() {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "endpoint_id"
+                && !v.trim().is_empty()
+            {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    req.headers()
+        .get("x-target-endpoint-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub(crate) async fn authenticate_device_or_user(
+    state: &SharedState,
+    req: Request<Body>,
+    method: &str,
+    path: &str,
+    write: bool,
+) -> Result<AuthedRequest, (StatusCode, String)> {
+    if req.headers().contains_key(HDR_ENDPOINT_ID) {
+        return authenticate(state, req, method, path)
+            .await
+            .map_err(|AuthError(c, m)| (c, m.to_string()));
+    }
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical());
+    let Some(user) = authenticate_user(state, req.headers(), peer_ip, false).await? else {
+        return Err((StatusCode::UNAUTHORIZED, "missing X-Endpoint-Id".into()));
+    };
+    let Some(endpoint_id) = target_endpoint_id(&req) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "endpoint_id query param or X-Target-Endpoint-Id header required".into(),
+        ));
+    };
+    let Some(scope) = resolve_device_scope(&state.pool, &endpoint_id).await? else {
+        return Err((StatusCode::NOT_FOUND, "device not found".into()));
+    };
+    let orgs = scope.org_candidates();
+    let nets = scope.network_candidates();
+    require_warp_access(&user, &orgs, &nets, write, false)?;
+    let body = to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "body too large".into()))?;
+    Ok(AuthedRequest {
+        endpoint_id: scope.endpoint_id,
+        body,
+        organization_id: scope.organization_id,
+    })
+}
 
 fn internal_err(ctx: &str, e: impl std::fmt::Display) -> (StatusCode, String) {
     tracing::error!(error = %e, context = ctx, "internal error in device handler");
@@ -38,9 +103,9 @@ pub async fn get_device_labels_handler(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
-    let auth = match authenticate(&state, req, &method, &path).await {
+    let auth = match authenticate_device_or_user(&state, req, &method, &path, false).await {
         Ok(a) => a,
-        Err(AuthError(c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return (c, m).into_response(),
     };
 
     let row: Option<(String,)> =
@@ -64,9 +129,9 @@ pub async fn patch_device_labels_handler(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
-    let auth = match authenticate(&state, req, &method, &path).await {
+    let auth = match authenticate_device_or_user(&state, req, &method, &path, true).await {
         Ok(a) => a,
-        Err(AuthError(c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return (c, m).into_response(),
     };
 
     let patch: PatchDeviceLabelsBody = match serde_json::from_slice(&auth.body) {
@@ -97,9 +162,9 @@ pub async fn patch_device_expiry_handler(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
-    let auth = match authenticate(&state, req, &method, &path).await {
+    let auth = match authenticate_device_or_user(&state, req, &method, &path, true).await {
         Ok(a) => a,
-        Err(AuthError(c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return (c, m).into_response(),
     };
 
     let patch: PatchDeviceExpiryBody = match serde_json::from_slice(&auth.body) {
@@ -212,9 +277,9 @@ pub async fn get_device_tags_handler(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
-    let auth = match authenticate(&state, req, &method, &path).await {
+    let auth = match authenticate_device_or_user(&state, req, &method, &path, false).await {
         Ok(a) => a,
-        Err(AuthError(c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return (c, m).into_response(),
     };
 
     match list_device_tags(&state.pool, &auth.endpoint_id).await {
@@ -229,9 +294,9 @@ pub async fn patch_device_tags_handler(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().as_str().to_string();
-    let auth = match authenticate(&state, req, &method, &path).await {
+    let auth = match authenticate_device_or_user(&state, req, &method, &path, true).await {
         Ok(a) => a,
-        Err(AuthError(c, m)) => return (c, m).into_response(),
+        Err((c, m)) => return (c, m).into_response(),
     };
 
     let patch: PatchDeviceTagsBody = match serde_json::from_slice(&auth.body) {

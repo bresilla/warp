@@ -26,6 +26,7 @@ mod presence;
 mod reconnect;
 mod register;
 mod relay_map;
+pub mod s3;
 pub mod service_auth;
 mod signing_key;
 mod snapshot;
@@ -44,11 +45,13 @@ use anyhow::Context;
 use secrecy::ExposeSecret;
 
 use crate::server::audit::{
-    AuditConfig, AuditSink, AuditStream, PostgresPgSink, WebhookStream, start_worker,
+    AuditConfig, AuditSink, AuditStream, PostgresPgSink, S3AuditArchiveStream, WebhookStream,
+    start_worker,
 };
 use crate::server::control::admin::AdminState;
 pub use crate::server::control::config::Args as ServeArgs;
-use crate::server::control::config::ServerFileConfig;
+use crate::server::control::config::{ServerFileConfig, resolve_credential_path};
+use crate::server::control::s3::S3Client;
 use crate::server::control::service_auth::ServiceAuth;
 use crate::server::control::state::AppState;
 use crate::server::control::user_auth::UserAuthState;
@@ -64,16 +67,39 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
     file_cfg.merge_env_fallbacks(&args);
     args.apply_file_defaults(&file_cfg);
     let user_auth = Arc::new(UserAuthState::from_config(&file_cfg.auth).context("load [auth]")?);
+    let s3_client = match &file_cfg.storage.s3 {
+        Some(s3_cfg) => Some(Arc::new(
+            S3Client::from_config(s3_cfg).context("load [storage.s3]")?,
+        )),
+        None => None,
+    };
+
+    if let Some(ref jwks_url) = user_auth.jwks_url {
+        tracing::info!(
+            jwks_url = %jwks_url,
+            refresh_secs = user_auth.jwks_refresh_secs,
+            "spawning dynamic PQ JWKS refresher"
+        );
+        user_auth.verifier.spawn_jwks_refresher(
+            jwks_url.clone(),
+            std::time::Duration::from_secs(user_auth.jwks_refresh_secs),
+        );
+    }
 
     tracing::info!(
         bind = %args.bind_addr(),
         deployment_relay_mode = ?crate::server::control::relay_map::deployment_relay_mode(),
+        s3_offload = s3_client.is_some(),
         "starting warp control plane"
     );
 
     let pool = db::connect(&args).await.context("connect to database")?;
 
-    let policy_key = signing_key::load(args.policy_key_env.as_deref(), &args.policy_key_path)?;
+    let policy_key_path = resolve_credential_path(std::path::Path::new(&args.policy_key_path));
+    let policy_key = signing_key::load(
+        args.policy_key_env.as_deref(),
+        &policy_key_path.to_string_lossy(),
+    )?;
     tracing::info!(
         pubkey = %hex::encode(policy_key.verifying_key().to_bytes()),
         "policy signing key loaded"
@@ -98,17 +124,51 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
             audit_config.webhook_headers.clone(),
         )));
     }
+    if let Some(ref s3) = s3_client {
+        streams.push(Box::new(S3AuditArchiveStream::new(s3.clone())));
+    }
 
     let audit = start_worker(audit_config, sinks, streams);
 
-    let state = Arc::new(AppState::new(
-        args.clone(),
-        pool,
-        policy_key,
-        service_auth,
-        user_auth,
-        audit,
-    ));
+    let state = Arc::new(
+        AppState::new(
+            args.clone(),
+            pool,
+            policy_key,
+            service_auth,
+            user_auth,
+            audit,
+        )
+        .with_s3(s3_client)
+        .with_tls(file_cfg.tls.clone()),
+    );
+
+    if let Some(rev_url) = state.user_auth.revocations_url.clone() {
+        tracing::info!(revocations_url = %rev_url, "spawning upstream revocation poller");
+        let poll_pool = state.pool.clone();
+        oath::revocation::spawn_revocation_poller(
+            oath::revocation::RevocationPollerConfig {
+                url: rev_url,
+                bearer_token: None,
+                interval: std::time::Duration::from_secs(30),
+            },
+            move |entries| {
+                let pool = poll_pool.clone();
+                async move {
+                    for entry in entries {
+                        user_auth::upsert_revocation_tombstone(
+                            &pool,
+                            &entry.jti,
+                            Some(&entry.subject),
+                            Some(entry.expires_at),
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                }
+            },
+        );
+    }
 
     let database_url = args.database_url_str().to_string();
     let listener_state = state.clone();
